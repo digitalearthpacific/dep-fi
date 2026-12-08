@@ -18,7 +18,11 @@ from botocore.exceptions import ClientError
 from dask.distributed import Client
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.searchers import PystacSearcher
-from frisky import hijack
+
+try:
+    from frisky import hijack
+except ImportError:
+    hijack = None
 import geopandas as gpd
 import joblib
 import numpy as np
@@ -224,9 +228,13 @@ def _extract_pending_clusters(
         threads_per_worker=threads_per_worker,
         memory_limit=memory_limit,
     ) as client:
-        client = hijack(client)
+        if hijack is not None:
+            client = hijack(client)
+            engine = "Frisky"
+        else:
+            engine = "Dask"
         print(
-            f"Using Frisky ({n_workers} workers x {threads_per_worker} threads, "
+            f"Using {engine} ({n_workers} workers x {threads_per_worker} threads, "
             f"{memory_limit}/worker), dashboard at {client.dashboard_link}",
             flush=True,
         )

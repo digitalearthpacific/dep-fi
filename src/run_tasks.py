@@ -2,9 +2,13 @@ from dataclasses import dataclass
 from datetime import datetime as DateTime, timezone
 import json
 from logging import INFO, Formatter, Logger, LogRecord, StreamHandler, getLogger
+import os
 from pathlib import Path
 import re
 import tempfile
+
+os.environ.setdefault("FRISKY_SUMMARY", "off")
+os.environ.setdefault("GDAL_CACHEMAX", "128")
 
 import boto3
 from dask.distributed import Client
@@ -17,6 +21,11 @@ from dep_tools.searchers import PystacSearcher
 from dep_tools.stac_utils import StacCreator
 from dep_tools.task import AwsStacTask as Task
 from dep_tools.writers import AwsDsCogWriter
+
+try:
+    from frisky import hijack
+except ImportError:
+    hijack = None
 from odc.stac import configure_rio
 import typer
 from typing_extensions import Annotated
@@ -227,6 +236,7 @@ def main(
     configure_rio(
         cloud_defaults=True,
         aws={"requester_pays": True},
+        GDAL_CACHEMAX=128 * 1024 * 1024,
         GDAL_HTTP_MAX_RETRY="10",
         GDAL_HTTP_RETRY_DELAY="2",
     )
@@ -298,9 +308,15 @@ def main(
                 threads_per_worker=threads_per_worker,
                 memory_limit=memory_limit,
             ) as client:
+                if hijack is not None:
+                    client = hijack(client)
+                    engine = "Frisky"
+                else:
+                    engine = "Dask"
                 log.info(
-                    f"Started dask client with {n_workers} workers "
-                    f"and {threads_per_worker} threads with {memory_limit} memory"
+                    f"Started {engine} client with {n_workers} workers "
+                    f"and {threads_per_worker} threads with {memory_limit} memory "
+                    f"(dashboard: {client.dashboard_link})"
                 )
                 paths = Task(
                     itempath=itempath,
