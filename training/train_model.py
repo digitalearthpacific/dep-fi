@@ -40,7 +40,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from stac_metadata import FEATURE_NAMES, S2_LOAD_BANDS  # noqa: E402
+from stac_metadata import FEATURE_NAMES, S2_LOAD_BANDS, SPECTRAL_INDICES  # noqa: E402
 from utils import (  # noqa: E402
     DEFAULT_S2_MASK_FILTERS,
     Sentinel2Loader,
@@ -88,6 +88,7 @@ def _empty_cluster_df() -> pd.DataFrame:
 def _enforce_schema(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return _empty_cluster_df()
+    df = df.rename(columns={k.upper(): k for k in SPECTRAL_INDICES})
     out = df[OUTPUT_COLUMNS].copy()
     out["class_id"] = out["class_id"].astype("int64")
     for col in ("class_name", "country", "cluster_id"):

@@ -29,6 +29,20 @@ DEFAULT_MODEL_BUCKET = "dep-public-staging"
 DEFAULT_MODEL_PREFIX = "dep_s2_fi/models"
 DEFAULT_INFERENCE_BATCH_SIZE = 250_000
 DEFAULT_MEDIAN_CHUNK_SIZE = 512
+S2_REFLECTANCE_BANDS = (
+    "coastal",
+    "blue",
+    "green",
+    "red",
+    "rededge1",
+    "rededge2",
+    "rededge3",
+    "nir",
+    "nir08",
+    "nir09",
+    "swir16",
+    "swir22",
+)
 
 SCL_VALUES = {
     "saturated or defective": 1,
@@ -308,28 +322,34 @@ def _safe_ratio(num: DataArray, denom: DataArray) -> DataArray:
     return num.copy(data=out)
 
 
-def add_spectral_indices(composite: Dataset) -> Dataset:
-    """Scale reflectance bands to [0, 1] and compute NDVI, NDMI, NDRE, and EVI."""
-    scale = np.float32(REFLECTANCE_SCALE)
-    scaled_vars = {
-        band: (composite[band].astype(np.float32) / scale) for band in S2_FEATURE_BANDS
-    }
+def add_spectral_indices(
+    composite: Dataset, *, scale: float | None = REFLECTANCE_SCALE
+) -> Dataset:
+    """Scale reflectance bands (if requested) and add lowercase ndvi, ndmi, ndre, and evi."""
+    out_vars: dict[str, DataArray] = {}
+    scale_f32 = np.float32(scale) if scale is not None else None
+    for name, da in composite.data_vars.items():
+        if name in S2_REFLECTANCE_BANDS:
+            band = da.astype(np.float32)
+            out_vars[name] = band / scale_f32 if scale_f32 is not None else band
+        else:
+            out_vars[name] = da
 
-    nir = scaled_vars["nir"]
-    red = scaled_vars["red"]
-    blue = scaled_vars["blue"]
-    rededge1 = scaled_vars["rededge1"]
-    swir16 = scaled_vars["swir16"]
+    nir = out_vars["nir"]
+    red = out_vars["red"]
+    blue = out_vars["blue"]
+    rededge1 = out_vars["rededge1"]
+    swir16 = out_vars["swir16"]
 
-    scaled_vars["NDVI"] = _safe_ratio(nir - red, nir + red)
-    scaled_vars["NDMI"] = _safe_ratio(nir - swir16, nir + swir16)
-    scaled_vars["NDRE"] = _safe_ratio(nir - rededge1, nir + rededge1)
-    scaled_vars["EVI"] = _safe_ratio(
+    out_vars["ndvi"] = _safe_ratio(nir - red, nir + red)
+    out_vars["ndmi"] = _safe_ratio(nir - swir16, nir + swir16)
+    out_vars["ndre"] = _safe_ratio(nir - rededge1, nir + rededge1)
+    out_vars["evi"] = _safe_ratio(
         np.float32(2.5) * (nir - red),
         nir + np.float32(6.0) * red - np.float32(7.5) * blue + np.float32(1.0),
     )
 
-    return Dataset(scaled_vars, coords=composite.coords, attrs=composite.attrs)
+    return Dataset(out_vars, coords=composite.coords, attrs=composite.attrs)
 
 
 def _resolve_feature_order(
@@ -429,19 +449,8 @@ class FIProcessor(Processor):
             )
         return xr.drop_vars(self.drop_vars, errors="ignore") if self.drop_vars else xr
 
-    def process(self, xr: Dataset) -> Dataset:
-        if xr.time.size < self.min_timesteps:
-            raise EmptyCollectionError(
-                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
-            )
-
-        if "scl" in xr:
-            xr = mask_clouds(xr, mask_filters=self.mask_filters)
-        xr = self._prepare_input(xr)
-
-        composite = compute_median_composite(
-            xr, median_chunk_size=self.median_chunk_size
-        )
+    def predict_composite(self, composite: Dataset) -> Dataset:
+        """Derive spectral indices and run Random Forest inference on `composite`."""
         features_ds = add_spectral_indices(composite)
         template = composite[S2_FEATURE_BANDS[0]]
 
@@ -488,6 +497,21 @@ class FIProcessor(Processor):
                 ),
             }
         )
+
+    def process(self, xr: Dataset) -> Dataset:
+        if xr.time.size < self.min_timesteps:
+            raise EmptyCollectionError(
+                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
+            )
+
+        if "scl" in xr:
+            xr = mask_clouds(xr, mask_filters=self.mask_filters)
+        xr = self._prepare_input(xr)
+
+        composite = compute_median_composite(
+            xr, median_chunk_size=self.median_chunk_size
+        )
+        return self.predict_composite(composite)
 
 
 class FIPostProcessor(Processor):

@@ -10,10 +10,13 @@ Merged, deduplicated, and schema-harmonized training points collected from
 - [extract_training_data.ipynb](extract_training_data.ipynb) — Interactive notebook to cluster points into 10 km cells, extract Sentinel-2 median features with Frisky, checkpoint each cluster Parquet to S3, and build `extracted_features.parquet`.
 - [train_model.ipynb](train_model.ipynb) — Dedicated model training notebook reading the versioned Parquet dataset from S3 to evaluate and fit the Random Forest model.
 - [train_model.py](train_model.py) — Script version used by the Argo workflow (`workflows/train-model.yaml`) for resumable extraction and training.
-- [extract_alphaearth_data.ipynb](extract_alphaearth_data.ipynb) — Fast local extraction notebook streaming 64-band Google AlphaEarth Foundations Zarr embeddings into per-cluster Parquets under `training/alphaearth/<version>/`.
+- [predict_tile.ipynb](predict_tile.ipynb) — Local tile prediction notebook to download the trained model from S3, build a cloud-masked Sentinel-2 median composite over a Fiji `PACIFIC_GRID_10` tile with Frisky/Dask, inspect class summaries and previews, and export local COGs.
+- [extract_alphaearth_data.ipynb](extract_alphaearth_data.ipynb) — Fast local extraction notebook sampling 64-band Google AlphaEarth Foundations Zarr embeddings into local per-cluster Parquets under `training/alphaearth/<version>/`.
 - [train_alphaearth_model.ipynb](train_alphaearth_model.ipynb) — Model preparation and benchmarking notebook (Linear Probe vs Random Forest) over extracted AlphaEarth Parquet features.
-- [extract_geomad_data.ipynb](extract_geomad_data.ipynb) — Local extraction notebook sampling 2025 `dep_s2_geomad` composites from `https://stac.staging.digitalearthpacific.io` (`12` spectral + `3` MAD + `4` indices) into `training/geomad/<version>/`.
+- [predict_alphaearth_tile.ipynb](predict_alphaearth_tile.ipynb) — Local tile prediction notebook running the trained AlphaEarth model directly over an AlphaEarth Zarr tile and exporting COGs.
+- [extract_geomad_data.ipynb](extract_geomad_data.ipynb) — Local extraction notebook sampling 2025 `dep_s2_geomad` composites from `https://stac.staging.digitalearthpacific.io` (`12` spectral + `3` MAD + `4` lowercase indices) into `training/geomad/<version>/`.
 - [train_geomad_model.ipynb](train_geomad_model.ipynb) — Model preparation and benchmarking notebook (`all_19` with MADs vs `core_14`) over extracted GeoMAD Parquet features.
+- [predict_geomad_tile.ipynb](predict_geomad_tile.ipynb) — Local tile prediction notebook running the trained GeoMAD model over a 2025 `dep_s2_geomad` tile and exporting COGs.
 
 ## Model Training & Argo Workflow
 

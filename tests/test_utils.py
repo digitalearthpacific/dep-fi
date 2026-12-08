@@ -237,6 +237,8 @@ def test_add_spectral_indices_values_and_zero_denominator():
     vals = {
         band: np.array([[2000.0, 0.0]], dtype=np.float32) for band in S2_FEATURE_BANDS
     }
+    vals["coastal"] = np.array([[2000.0, 0.0]], dtype=np.float32)
+    vals["emad"] = np.array([[0.123, 0.0]], dtype=np.float32)
     vals["nir"] = np.array([[4000.0, 0.0]], dtype=np.float32)
     vals["red"] = np.array([[1000.0, 0.0]], dtype=np.float32)
     vals["blue"] = np.array([[500.0, 0.0]], dtype=np.float32)
@@ -258,25 +260,45 @@ def test_add_spectral_indices_values_and_zero_denominator():
     ).odc.assign_crs(geobox.crs)
 
     out = add_spectral_indices(comp)
-    assert list(out.data_vars) == FEATURE_NAMES
+    assert list(out.data_vars) == [
+        *S2_FEATURE_BANDS,
+        "coastal",
+        "emad",
+        "ndvi",
+        "ndmi",
+        "ndre",
+        "evi",
+    ]
+    # Existing extra vars and other reflectance bands are preserved
+    np.testing.assert_allclose(out["emad"].values[0, 0], 0.123, rtol=1e-6)
+    np.testing.assert_allclose(out["coastal"].values[0, 0], 0.2, rtol=1e-6)
     # Scaled reflectance check: nir=0.4, red=0.1, blue=0.05, rededge1=0.2, swir16=0.1
     np.testing.assert_allclose(out["nir"].values[0, 0], 0.4, rtol=1e-6)
     np.testing.assert_allclose(
-        out["NDVI"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
+        out["ndvi"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
     )
     np.testing.assert_allclose(
-        out["NDMI"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
+        out["ndmi"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
     )
     np.testing.assert_allclose(
-        out["NDRE"].values[0, 0], (0.4 - 0.2) / (0.4 + 0.2), rtol=1e-6
+        out["ndre"].values[0, 0], (0.4 - 0.2) / (0.4 + 0.2), rtol=1e-6
     )
     expected_evi = 2.5 * (0.4 - 0.1) / (0.4 + 6.0 * 0.1 - 7.5 * 0.05 + 1.0)
-    np.testing.assert_allclose(out["EVI"].values[0, 0], expected_evi, rtol=1e-6)
+    np.testing.assert_allclose(out["evi"].values[0, 0], expected_evi, rtol=1e-6)
 
-    # Zero denominator -> NaN for NDVI/NDMI/NDRE
-    assert np.isnan(out["NDVI"].values[0, 1])
-    assert np.isnan(out["NDMI"].values[0, 1])
-    assert np.isnan(out["NDRE"].values[0, 1])
+    # Zero denominator -> NaN for ndvi/ndmi/ndre
+    assert np.isnan(out["ndvi"].values[0, 1])
+    assert np.isnan(out["ndmi"].values[0, 1])
+    assert np.isnan(out["ndre"].values[0, 1])
+
+    # Passing scale=None keeps pre-scaled bands intact without double scaling
+    rescaled = add_spectral_indices(
+        out.drop_vars(["ndvi", "ndmi", "ndre", "evi"]), scale=None
+    )
+    np.testing.assert_allclose(rescaled["nir"].values[0, 0], 0.4, rtol=1e-6)
+    np.testing.assert_allclose(
+        rescaled["ndvi"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize(
@@ -337,6 +359,30 @@ def test_fi_processor_end_to_end_and_nodata(tmp_path: Path, with_names: bool, co
     np.testing.assert_array_equal(
         out["probability"].values, out_batched["probability"].values
     )
+
+
+def test_fi_processor_predict_composite_matches_process(tmp_path: Path):
+    model_path = tmp_path / "model.joblib"
+    joblib.dump(_train_dummy_rf(), model_path)
+
+    ds = _make_s2_dataset(n_times=5, width=12, height=12, chunked=False)
+    ds["scl"].values[:, 0, 0] = 0
+    ds["scl"].values[:, 0, 1] = 8
+    ds = ds.chunk({"time": 1, "y": 12, "x": 12})
+
+    proc = FIProcessor(model_local_path=model_path, min_timesteps=5)
+    expected = proc.process(ds)
+
+    masked = mask_clouds(ds, mask_filters=DEFAULT_S2_MASK_FILTERS).drop_vars(["scl"])
+    composite = compute_median_composite(masked)
+    actual = proc.predict_composite(composite)
+
+    assert set(actual.data_vars) == {"classification", "probability"}
+    for var in ("classification", "probability"):
+        np.testing.assert_array_equal(actual[var].values, expected[var].values)
+        assert actual[var].odc.nodata == expected[var].odc.nodata
+        assert actual[var].attrs == expected[var].attrs
+        assert actual[var].odc.geobox == expected[var].odc.geobox
 
 
 def test_fi_processor_min_timesteps_raises(tmp_path: Path):

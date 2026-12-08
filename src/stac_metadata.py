@@ -13,7 +13,7 @@ S2_FEATURE_BANDS = [
     "swir22",
 ]
 
-SPECTRAL_INDICES = ["NDVI", "NDMI", "NDRE", "EVI"]
+SPECTRAL_INDICES = ["ndvi", "ndmi", "ndre", "evi"]
 
 FEATURE_NAMES = [*S2_FEATURE_BANDS, *SPECTRAL_INDICES]
 
@@ -54,7 +54,7 @@ FI_PROCESSING = {
         "remove saturated or defective pixels and medium/high probability clouds "
         "(with morphological opening, closing, and dilation of 3 pixels), reduced "
         "with a temporal median composite, scaled to surface reflectance [0, 1], "
-        "augmented with NDVI, NDMI, NDRE, and EVI spectral indices, and classified "
+        "augmented with ndvi, ndmi, ndre, and evi spectral indices, and classified "
         "using a Random Forest model."
     ),
 }

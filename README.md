@@ -15,7 +15,7 @@ Sentinel-2 Level-2A imagery.
    nodata values.
 4. Scale reflectance bands (`blue`, `green`, `red`, `rededge1`, `rededge2`,
    `rededge3`, `nir`, `nir09`, `swir16`, `swir22`) to `[0, 1]` and derive
-   `NDVI`, `NDMI`, `NDRE`, and `EVI`.
+   `ndvi`, `ndmi`, `ndre`, and `evi`.
 5. Download and extract the scikit-learn Random Forest model from S3
    (`s3://dep-public-staging/dep_s2_fi/models/<model_s3_path>` by default) and
    predict:
