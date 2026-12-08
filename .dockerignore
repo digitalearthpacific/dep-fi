@@ -1,0 +1,7 @@
+# Keep the build context small and the `COPY . /code` layer stable
+.git
+.github
+.venv
+**/__pycache__
+*.tif
+tests/**
