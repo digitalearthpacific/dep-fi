@@ -1,1 +1,8 @@
 git+https://github.com/digitalearthpacific/dep-tools.git@d633c749174e2e5b6352241186eced6e2acd4cef
+dask[distributed]
+frisky[dask]==0.7.2
+joblib
+pandas
+pyarrow
+scikit-learn==1.7.1
+typer

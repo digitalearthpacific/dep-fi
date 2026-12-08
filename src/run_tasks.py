@@ -2,10 +2,11 @@ from dataclasses import dataclass
 from datetime import datetime as DateTime, timezone
 import json
 from logging import INFO, Formatter, Logger, LogRecord, StreamHandler, getLogger
+from pathlib import Path
 import re
+import tempfile
 
 import boto3
-import typer
 from dask.distributed import Client
 from dep_tools.aws import object_exists
 from dep_tools.exceptions import EmptyCollectionError
@@ -17,36 +18,22 @@ from dep_tools.stac_utils import StacCreator
 from dep_tools.task import AwsStacTask as Task
 from dep_tools.writers import AwsDsCogWriter
 from odc.stac import configure_rio
-from planetary_computer import sign_url
+import typer
 from typing_extensions import Annotated
 
 from stac_metadata import (
-    S2_ASSET_METADATA,
+    FI_PROCESSING,
+    S2_LOAD_BANDS,
     SENSOR_COMMON_PROPERTIES,
     build_asset_overrides,
 )
 from utils import (
-    GeoMADPostProcessor,
-    GeoMADProcessor,
-    GeoMADSentinel1Processor,
-    GeoMADSentinel2Processor,
+    FIPostProcessor,
+    FIProcessor,
     Sentinel2Loader,
+    fetch_and_extract_model,
+    resolve_model_s3_uri,
 )
-
-S2_BANDS = ["scl", *S2_ASSET_METADATA]
-
-# Static processing extension fields for Sentinel-2 ({collection} filled at run time).
-S2_PROCESSING = {
-    "facility": "Digital Earth Pacific",
-    "lineage": (
-        "Geometric median and median absolute deviations (GeoMAD) of Sentinel-2 "
-        "Level-2A surface reflectance from Element 84 Earth Search ({collection}). "
-        "Pixels flagged by the scene classification (SCL) as saturated or "
-        "defective, or as medium or high probability cloud, are masked before "
-        "the composite is computed; the cloud mask is cleaned with morphological "
-        "opening, closing and dilation (3 pixels)."
-    ),
-}
 
 
 class JsonFormatter(Formatter):
@@ -74,7 +61,7 @@ class JsonFormatter(Formatter):
 
 def get_logger(region_code: str) -> Logger:
     """Set up a logger that emits one JSON object per line."""
-    log = getLogger("GEOMAD")
+    log = getLogger("FI")
     if not log.handlers:
         log.addHandler(StreamHandler())
     for handler in log.handlers:
@@ -90,9 +77,9 @@ def _parse_tile_id(tile_id: str) -> tuple[int, ...]:
 
 
 def _normalize_period(datetime: str) -> str:
-    """Normalize a bare 4-digit year (e.g. '2025') to odc-stats '2025--P1Y'."""
+    """Normalize a bare 4-digit year (e.g. '2025') to '2025-02-01/2025-11-30'."""
     if re.fullmatch(r"\d{4}", datetime):
-        return f"{datetime}--P1Y"
+        return f"{datetime}-02-01/{datetime}-11-30"
     return datetime
 
 
@@ -103,7 +90,6 @@ class _ProductConfig:
     drop_vars: list[str]
     searcher: PystacSearcher
     loader: OdcLoader
-    processor_cls: type[GeoMADProcessor]
     processing: dict[str, str] | None
 
 
@@ -111,110 +97,69 @@ def _configure_product(
     base_product: str,
     datetime: str,
     xy_chunk_size: int,
-    all_bands: bool,
     include_s2_jp2: bool,
     use_collection_one: bool,
     log: Logger,
 ) -> _ProductConfig:
+    if base_product != "s2":
+        raise ValueError(f"Base product {base_product!r} not supported")
+
+    log.info("Configuring Sentinel-2 Forest Invasives process")
+    collection = "sentinel-2-c1-l2a" if use_collection_one else "sentinel-2-l2a"
+    log.info(f"Using collection {collection}")
     chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
+    bands = list(S2_LOAD_BANDS)
 
-    if base_product == "s2":
-        log.info("Configuring Sentinel-2 process")
-        collection = "sentinel-2-c1-l2a" if use_collection_one else "sentinel-2-l2a"
-        log.info(f"Using collection {collection}")
-        bands = S2_BANDS if all_bands else ["scl", "red", "green", "blue"]
-        return _ProductConfig(
-            collection=collection,
+    return _ProductConfig(
+        collection=collection,
+        bands=bands,
+        drop_vars=["scl"],
+        searcher=PystacSearcher(
+            catalog="https://earth-search.aws.element84.com/v1/",
+            collections=[collection],
+            datetime=datetime,
+        ),
+        loader=Sentinel2Loader(
             bands=bands,
-            drop_vars=["scl"],
-            searcher=PystacSearcher(
-                catalog="https://earth-search.aws.element84.com/v1/",
-                collections=[collection],
-                datetime=datetime,
-            ),
-            loader=Sentinel2Loader(
-                bands=bands,
-                chunks=chunks,
-                groupby="solar_day",
-                fail_on_error=True,
-                nodata=0,
-                include_jp2=include_s2_jp2,
-                log=log,
-            ),
-            processor_cls=GeoMADSentinel2Processor,
-            processing={
-                k: v.format(collection=collection) for k, v in S2_PROCESSING.items()
-            },
-        )
-
-    if base_product == "s1":
-        log.info("Configuring Sentinel-1 process")
-        collection = "sentinel-1-rtc"
-        bands = ["vv", "vh"]
-        return _ProductConfig(
-            collection=collection,
-            bands=bands,
-            drop_vars=[],
-            searcher=PystacSearcher(
-                catalog="https://planetarycomputer.microsoft.com/api/stac/v1/",
-                collections=[collection],
-                datetime=datetime,
-                query={
-                    "sat:orbit_state": {"eq": "descending"},
-                    "sar:polarizations": {"eq": ["VV", "VH"]},
-                },
-            ),
-            loader=OdcLoader(
-                bands=bands,
-                chunks=chunks,
-                groupby="solar_day",
-                fail_on_error=True,
-                patch_url=sign_url,
-            ),
-            processor_cls=GeoMADSentinel1Processor,
-            processing=None,
-        )
-
-    raise ValueError(f"Base product {base_product!r} not supported")
+            chunks=chunks,
+            groupby="solar_day",
+            fail_on_error=True,
+            nodata=0,
+            include_jp2=include_s2_jp2,
+            log=log,
+        ),
+        processing={
+            k: v.format(collection=collection) for k, v in FI_PROCESSING.items()
+        },
+    )
 
 
 def _build_run_parameters(
     base_product: str,
     collection: str,
-    processor: GeoMADProcessor,
+    processor: FIProcessor,
     decimated: bool,
-    all_bands: bool,
-    visual: bool,
-    scale: float | None,
-    offset: float | None,
     include_s2_jp2: bool,
+    model_path: str,
 ) -> dict:
-    params: dict = {
+    # Format ops as strings ("opening(3)") rather than mixed [str, int]
+    # lists so Arrow / stac-geoparquet (rustac) can infer a homogeneous type.
+    mask_filters = {
+        ", ".join(k) if isinstance(k, tuple) else k: [
+            f"{op}({radius})" for op, radius in v
+        ]
+        for k, v in processor.mask_filters.items()
+    }
+    return {
         "base_product": base_product,
         "collection": collection,
         "min_timesteps": processor.min_timesteps,
         "decimated": decimated,
-        "all_bands": all_bands,
-        "visual": visual,
+        "include_s2_jp2": include_s2_jp2,
+        "model_s3_path": model_path,
+        "mask_filters": mask_filters,
     }
-    if scale is not None:
-        params["scale"] = scale
-    if offset is not None:
-        params["offset"] = offset
-    if base_product == "s2":
-        params["include_s2_jp2"] = include_s2_jp2
-        # Format ops as strings ("opening(3)") rather than mixed [str, int]
-        # lists so Arrow / stac-geoparquet (rustac) can infer a homogeneous type.
-        params["mask_filters"] = {
-            ", ".join(k) if isinstance(k, tuple) else k: [
-                f"{op}({radius})" for op, radius in v
-            ]
-            for k, v in processor.mask_filters.items()
-        }
-    return params
 
-
-###########
 
 def main(
     tile_id: Annotated[str, typer.Option()],
@@ -228,7 +173,6 @@ def main(
     xy_chunk_size: int = 3201,
     decimated: bool = False,
     overwrite: Annotated[bool, typer.Option()] = False,
-    visual: Annotated[bool, typer.Option()] = True,
     public_url_prefix: Annotated[
         str | None,
         typer.Option(
@@ -250,9 +194,10 @@ def main(
             )
         ),
     ] = True,
-    model_s3_path: Annotated[str, typer.Option()] = "RF_Invasives_2025.zip"
+    use_collection_one: Annotated[bool, typer.Option()] = False,
+    min_timesteps: Annotated[int, typer.Option()] = 5,
+    model_s3_path: Annotated[str, typer.Option()] = "RF_Invasives_2025.zip",
 ) -> None:
-
     log = get_logger(tile_id)
     log.info("Starting processing.")
 
@@ -261,7 +206,9 @@ def main(
     product = _configure_product(
         base_product=base_product,
         datetime=period,
+        xy_chunk_size=xy_chunk_size,
         include_s2_jp2=include_s2_jp2,
+        use_collection_one=use_collection_one,
         log=log,
     )
 
@@ -303,81 +250,77 @@ def main(
         log.info(f"Item already exists at {stac_document}")
         raise typer.Exit()
 
-
-    processor = product.processor_cls(
-        geomad_options=geomad_options,
-        min_timesteps=5,
-        drop_vars=product.drop_vars,
-    )
-    writer = AwsDsCogWriter(
-        itempath, write_multithreaded=True, compress="zstd", predictor=2
+    resolved_model_ref = (
+        model_s3_path
+        if Path(model_s3_path).is_file()
+        else resolve_model_s3_uri(model_s3_path)
     )
 
-    # True colour image (uint8 RGBA, stretched 0-3000) is only made for S2
-    visual = visual and base_product == "s2"
-    run_parameters = _build_run_parameters(
-        base_product=base_product,
-        collection=product.collection,
-        processor=processor,
-        decimated=decimated,
-        all_bands=all_bands,
-        visual=visual,
-        scale=scale,
-        offset=offset,
-        include_s2_jp2=include_s2_jp2,
-    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        log.info(f"Fetching model from {resolved_model_ref}")
+        model_local_path = fetch_and_extract_model(model_s3_path, tmpdir)
+        log.info(f"Loaded model file at {model_local_path}")
 
-    stac_creator = StacCreator(
-        itempath=itempath,
-        with_raster=True,
-        asset_overrides=build_asset_overrides(base_product, visual=visual),
-        processing=product.processing,
-        parameters=run_parameters,
-        thumbnail="visual" if visual else None,
-    )
-    post_processor = GeoMADPostProcessor(
-        vars=product.bands,
-        drop_vars=product.drop_vars,
-        scale=scale,
-        offset=offset,
-        visual=visual,
-        extra_stac_properties=SENSOR_COMMON_PROPERTIES.get(base_product),
-    )
+        processor = FIProcessor(
+            model_local_path=model_local_path,
+            min_timesteps=min_timesteps,
+            drop_vars=product.drop_vars,
+        )
 
-    try:
-        with Client(
-            n_workers=n_workers,
-            threads_per_worker=threads_per_worker,
-            memory_limit=memory_limit,
-        ) as client:
-            if frisky:
-                from frisky import hijack
+        writer = AwsDsCogWriter(
+            itempath, write_multithreaded=True, compress="zstd", predictor=2
+        )
 
-                client = hijack(client)
-                log.info(f"Using Frisky, dashboard at {client.dashboard_link}")
-            log.info(
-                f"Started dask client with {n_workers} workers "
-                f"and {threads_per_worker} threads with {memory_limit} memory"
-            )
-            paths = Task(
-                itempath=itempath,
-                id=tile_index,
-                area=geobox,
-                searcher=product.searcher,
-                loader=product.loader,
-                processor=processor,
-                writer=writer,
-                logger=log,
-                post_processor=post_processor,
-                stac_creator=stac_creator,
-                period=period,
-            ).run()
-    except EmptyCollectionError:
-        log.info("No items found for this tile")
-        raise typer.Exit()
-    except Exception as e:
-        log.exception(f"Failed to process with error: {e}")
-        raise typer.Exit(code=1)
+        run_parameters = _build_run_parameters(
+            base_product=base_product,
+            collection=product.collection,
+            processor=processor,
+            decimated=decimated,
+            include_s2_jp2=include_s2_jp2,
+            model_path=resolved_model_ref,
+        )
+
+        stac_creator = StacCreator(
+            itempath=itempath,
+            with_raster=True,
+            asset_overrides=build_asset_overrides(),
+            processing=product.processing,
+            parameters=run_parameters,
+            thumbnail=None,
+        )
+        post_processor = FIPostProcessor(
+            extra_stac_properties=SENSOR_COMMON_PROPERTIES.get(base_product),
+        )
+
+        try:
+            with Client(
+                n_workers=n_workers,
+                threads_per_worker=threads_per_worker,
+                memory_limit=memory_limit,
+            ) as client:
+                log.info(
+                    f"Started dask client with {n_workers} workers "
+                    f"and {threads_per_worker} threads with {memory_limit} memory"
+                )
+                paths = Task(
+                    itempath=itempath,
+                    id=tile_index,
+                    area=geobox,
+                    searcher=product.searcher,
+                    loader=product.loader,
+                    processor=processor,
+                    writer=writer,
+                    logger=log,
+                    post_processor=post_processor,
+                    stac_creator=stac_creator,
+                    period=period,
+                ).run()
+        except EmptyCollectionError:
+            log.info("No items found for this tile")
+            raise typer.Exit()
+        except Exception as e:
+            log.exception(f"Failed to process with error: {e}")
+            raise typer.Exit(code=1)
 
     output_url = (
         f"{public_url_prefix.rstrip('/')}/{stac_document}"
