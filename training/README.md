@@ -9,6 +9,7 @@ Merged, deduplicated, and schema-harmonized training points collected from
 2. **[extract_geomad_data.ipynb](extract_geomad_data.ipynb)** — Sample 2025 `dep_s2_geomad` (`12` spectral + `3` MAD + `4` indices = `19` features) into resumable per-cluster Parquets under `training/geomad/<version>/`.
 3. **[train_geomad_model.ipynb](train_geomad_model.ipynb)** — Benchmark `all_19` vs `core_14`, fit the Random Forest model, save `geomad-<version>.joblib.zip`, and optionally upload to S3.
 4. **[predict_geomad_tile.ipynb](predict_geomad_tile.ipynb)** — Run the exact production `prepare_geomad_features` + `FIProcessor` code on a single `PACIFIC_GRID_10` tile locally and preview results before launching regional Argo runs.
+5. **[9_combine_country.ipynb](9_combine_country.ipynb)** — Filter a STAC GeoParquet index for a country via `gadm()`, mosaic `classification` and `probability` with `odc.stac`, export one COG per band, and write the matching STAC Item.
 
 ## Published Model & Regional Argo Runs
 
