@@ -17,6 +17,7 @@ Merged, deduplicated, and schema-harmonized training points collected from
 - [extract_geomad_data.ipynb](extract_geomad_data.ipynb) — Local extraction notebook sampling 2025 `dep_s2_geomad` composites from `https://stac.staging.digitalearthpacific.io` (`12` spectral + `3` MAD + `4` lowercase indices) into `training/geomad/<version>/`.
 - [train_geomad_model.ipynb](train_geomad_model.ipynb) — Model preparation and benchmarking notebook (`all_19` with MADs vs `core_14`) over extracted GeoMAD Parquet features.
 - [predict_geomad_tile.ipynb](predict_geomad_tile.ipynb) — Local tile prediction notebook running the trained GeoMAD model over a 2025 `dep_s2_geomad` tile and exporting COGs.
+- [model_comparison.md](model_comparison.md) — Benchmark and methodology comparison between the raw Sentinel-2 Median and GeoMAD (`core_14` / `all_19`) models.
 
 ## Model Training & Argo Workflow
 
