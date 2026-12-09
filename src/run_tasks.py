@@ -99,6 +99,7 @@ def build_run_parameters(
     stac_api: str,
     collection: str,
     decimated: bool,
+    mask_gadm: bool,
     model_path: str,
     features: list[str],
 ) -> dict:
@@ -106,6 +107,7 @@ def build_run_parameters(
         "stac_api": stac_api,
         "collection": collection,
         "decimated": decimated,
+        "mask_gadm": mask_gadm,
         "model_s3_path": model_path,
         "features": list(features),
     }
@@ -121,6 +123,7 @@ def main(
     model_s3_path: Annotated[str, typer.Option()] = DEFAULT_MODEL_NAME,
     pool: Annotated[int, typer.Option()] = 16,
     decimated: bool = False,
+    mask_gadm: Annotated[bool, typer.Option()] = True,
     overwrite: Annotated[bool, typer.Option()] = False,
     public_url_prefix: Annotated[
         str | None,
@@ -186,7 +189,11 @@ def main(
         model_local_path = fetch_and_extract_model(model_s3_path, tmpdir)
         log.info(f"Loaded model file at {model_local_path}")
 
-        processor = FIProcessor(model_local_path=model_local_path)
+        processor = FIProcessor(
+            model_local_path=model_local_path,
+            send_area_to_processor=mask_gadm,
+            mask_gadm=mask_gadm,
+        )
         model_features = (
             [str(col) for col in processor.model.feature_names_in_]
             if hasattr(processor.model, "feature_names_in_")
@@ -200,6 +207,7 @@ def main(
             stac_api=stac_api,
             collection=collection,
             decimated=decimated,
+            mask_gadm=mask_gadm,
             model_path=resolved_model_ref,
             features=model_features,
         )

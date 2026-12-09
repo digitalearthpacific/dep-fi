@@ -317,8 +317,12 @@ def test_fi_processor_end_to_end_and_nodata(tmp_path: Path, with_names: bool, co
     ds["red"].values[:, 0, 0] = SPECTRAL_NODATA
     ds["emad"].values[:, 0, 1] = MAD_NODATA
 
-    proc_single = FIProcessor(model_local_path=model_path, batch_size=500)
-    proc_batched = FIProcessor(model_local_path=model_path, batch_size=23)
+    proc_single = FIProcessor(
+        model_local_path=model_path, batch_size=500, mask_gadm=False
+    )
+    proc_batched = FIProcessor(
+        model_local_path=model_path, batch_size=23, mask_gadm=False
+    )
 
     out = proc_single.process(ds)
     out_batched = proc_batched.process(ds)
@@ -356,12 +360,65 @@ def test_fi_processor_end_to_end_and_nodata(tmp_path: Path, with_names: bool, co
     )
 
 
+def test_fi_processor_masks_to_gadm_before_prediction(monkeypatch, tmp_path: Path):
+    import utils
+
+    model_path = tmp_path / "model.joblib"
+    joblib.dump(_train_dummy_rf(), model_path)
+
+    ds = _make_geomad_dataset(n_times=1, width=4, height=4)
+    geobox = ds.odc.geobox
+    mask_calls: list[tuple[DataArray, GeoBox]] = []
+
+    def _fake_mask_to_gadm(da, area):
+        mask_calls.append((da, area))
+        # Mask out top 2 rows (8 of 16 pixels) as ocean/outside GADM
+        masked = da.copy()
+        masked.values[:2, :] = np.nan
+        return masked
+
+    monkeypatch.setattr(utils, "mask_to_gadm", _fake_mask_to_gadm)
+
+    proc = FIProcessor(model_local_path=model_path, mask_gadm=True)
+    seen_batch_rows: list[int] = []
+    orig_predict_proba = proc.model.predict_proba
+
+    def _spy_predict_proba(X):
+        seen_batch_rows.append(len(X))
+        return orig_predict_proba(X)
+
+    monkeypatch.setattr(proc.model, "predict_proba", _spy_predict_proba)
+
+    out = proc.process(ds, area=geobox)
+
+    assert len(mask_calls) == 1
+    assert isinstance(mask_calls[0][0], DataArray)
+    assert mask_calls[0][0].dims == ("y", "x")
+    assert mask_calls[0][1] == geobox
+    assert sum(seen_batch_rows) == 8  # Only the 8 land pixels reached predict_proba
+
+    assert np.all(out["classification"].values[:2, :] == UINT8_NODATA)
+    assert np.all(out["probability"].values[:2, :] == UINT8_NODATA)
+    assert np.all(out["classification"].values[2:, :] != UINT8_NODATA)
+
+    # Also works via predict_features() falling back to features.odc.geobox
+    seen_batch_rows.clear()
+    features = prepare_geomad_features(ds)
+    out_direct = proc.predict_features(features)
+    assert len(mask_calls) == 2
+    assert mask_calls[1][1] == geobox
+    assert sum(seen_batch_rows) == 8
+    np.testing.assert_array_equal(
+        out_direct["classification"].values, out["classification"].values
+    )
+
+
 def test_fi_processor_empty_time_raises(tmp_path: Path):
     model_path = tmp_path / "model.joblib"
     joblib.dump(_train_dummy_rf(), model_path)
     ds = _make_geomad_dataset(n_times=1).isel(time=slice(0, 0))
 
-    proc = FIProcessor(model_local_path=model_path)
+    proc = FIProcessor(model_local_path=model_path, mask_gadm=False)
     with pytest.raises(EmptyCollectionError):
         proc.process(ds)
 

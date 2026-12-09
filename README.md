@@ -13,6 +13,8 @@ annual Sentinel-2 GeoMAD (`dep_s2_geomad`) composites.
 
 ## Regional Inference (`src/run_tasks.py`)
 
+Masks predictions to Pacific land boundaries via `dep_tools.utils.mask_to_gadm` (toggle with `--no-mask-gadm`) before running Random Forest inference:
+
 ```bash
 python src/run_tasks.py \
   --tile-id 64,20 \

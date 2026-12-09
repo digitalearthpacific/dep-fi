@@ -87,8 +87,9 @@ FI_PROCESSING = {
         "Digital Earth Pacific Sentinel-2 GeoMAD ({collection} from {stac_api}) "
         "spectral and MAD bands are masked for band-specific nodata (0 spectral, "
         "65535 MAD), scaled by 0.0001 to surface reflectance, augmented with "
-        "ndvi, ndmi, ndre, and evi spectral indices, and classified using a "
-        "Random Forest model."
+        "ndvi, ndmi, ndre, and evi spectral indices, masked to Pacific land "
+        "areas with GADM (mask_to_gadm), and classified using a Random Forest "
+        "model."
     ),
 }
 

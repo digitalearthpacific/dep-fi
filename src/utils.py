@@ -12,6 +12,8 @@ import odc.geo.xr  # noqa: F401  registers the .odc accessor
 import pandas as pd
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.processors import Processor
+from dep_tools.utils import mask_to_gadm
+from odc.geo.geobox import GeoBox
 from xarray import DataArray, Dataset
 
 from stac_metadata import (
@@ -143,9 +145,7 @@ def _safe_ratio(num: DataArray, denom: DataArray) -> DataArray:
     return num.copy(data=out)
 
 
-def add_spectral_indices(
-    composite: Dataset, *, scale: float | None = None
-) -> Dataset:
+def add_spectral_indices(composite: Dataset, *, scale: float | None = None) -> Dataset:
     """Optionally scale spectral bands and add lowercase ndvi, ndmi, ndre, and evi."""
     out_vars: dict[str, DataArray] = {}
     scale_f32 = np.float32(scale) if scale is not None else None
@@ -183,9 +183,7 @@ def prepare_geomad_features(ds: Dataset) -> Dataset:
     scaled: dict[str, DataArray] = {}
     for name, da in ds.data_vars.items():
         if name in spectral_set:
-            scaled[name] = (
-                da.astype("float32").where(da != SPECTRAL_NODATA) * scale
-            )
+            scaled[name] = da.astype("float32").where(da != SPECTRAL_NODATA) * scale
         elif name in mad_set:
             scaled[name] = da.astype("float32").where(da != MAD_NODATA) * scale
         else:
@@ -255,13 +253,15 @@ class FIProcessor(Processor):
     def __init__(
         self,
         model_local_path: str | Path,
-        send_area_to_processor: bool = False,
+        send_area_to_processor: bool = True,
         batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
+        mask_gadm: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(send_area_to_processor, **kwargs)
         self.model_local_path = Path(model_local_path)
         self.batch_size = batch_size
+        self.mask_gadm = mask_gadm
 
         self.model = joblib.load(self.model_local_path)
         classes = np.asarray(self.model.classes_)
@@ -278,7 +278,9 @@ class FIProcessor(Processor):
             )
         self._classes_u8 = classes.astype(np.uint8)
 
-    def predict_features(self, features_ds: Dataset) -> Dataset:
+    def predict_features(
+        self, features_ds: Dataset, area: GeoBox | None = None
+    ) -> Dataset:
         """Run batched Random Forest inference on prepared GeoMAD features."""
         template = features_ds["red"]
         available = {
@@ -293,6 +295,10 @@ class FIProcessor(Processor):
         valid_mask = np.ones(n_pixels, dtype=bool)
         for arr in flat_arrays:
             valid_mask &= np.isfinite(arr)
+        if self.mask_gadm:
+            mask_area = area if area is not None else features_ds.odc.geobox
+            masked_template = mask_to_gadm(template, mask_area)
+            valid_mask &= np.isfinite(masked_template.values.ravel())
         valid_indices = np.flatnonzero(valid_mask)
 
         cls_flat = np.full(n_pixels, UINT8_NODATA, dtype=np.uint8)
@@ -328,10 +334,10 @@ class FIProcessor(Processor):
             }
         )
 
-    def process(self, xr: Dataset) -> Dataset:
+    def process(self, xr: Dataset, area: GeoBox | None = None) -> Dataset:
         if "time" in xr.dims and xr.sizes["time"] == 0:
             raise EmptyCollectionError("No GeoMAD timesteps loaded")
-        return self.predict_features(prepare_geomad_features(xr))
+        return self.predict_features(prepare_geomad_features(xr), area=area)
 
 
 class FIPostProcessor(Processor):

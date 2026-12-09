@@ -68,6 +68,7 @@ def test_build_run_parameters():
         stac_api=DEFAULT_STAC_CATALOG,
         collection=DEFAULT_COLLECTION,
         decimated=False,
+        mask_gadm=True,
         model_path="s3://dep-public-staging/dep_s2_fi/models/geomad-0.0.0.joblib.zip",
         features=FEATURE_NAMES,
     )
@@ -76,6 +77,7 @@ def test_build_run_parameters():
         "stac_api": DEFAULT_STAC_CATALOG,
         "collection": DEFAULT_COLLECTION,
         "decimated": False,
+        "mask_gadm": True,
         "model_s3_path": (
             "s3://dep-public-staging/dep_s2_fi/models/geomad-0.0.0.joblib.zip"
         ),
