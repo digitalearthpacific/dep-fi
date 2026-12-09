@@ -9,17 +9,25 @@ from botocore.exceptions import ClientError, NoCredentialsError
 import joblib
 import numpy as np
 import odc.geo.xr  # noqa: F401  registers the .odc accessor
+import odc.stac
 import pandas as pd
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.processors import Processor
+from dep_tools.searchers import PystacSearcher
+from dep_tools.stac_utils import StacCreator
 from dep_tools.utils import mask_to_gadm
 from odc.geo.geobox import GeoBox
+from scipy.ndimage import uniform_filter
 from xarray import DataArray, Dataset
 
 from stac_metadata import (
+    CLASSIFICATION_SCHEMA,
+    DEM_COLLECTION,
+    DEM_STAC_CATALOG,
     FEATURE_NAMES,
     GEOMAD_MAD_BANDS,
     GEOMAD_SPECTRAL_BANDS,
+    TEXTURE_SOURCE_BANDS,
 )
 
 GEOMAD_SCALE = 0.0001
@@ -146,7 +154,7 @@ def _safe_ratio(num: DataArray, denom: DataArray) -> DataArray:
 
 
 def add_spectral_indices(composite: Dataset, *, scale: float | None = None) -> Dataset:
-    """Optionally scale spectral bands and add lowercase ndvi, ndmi, ndre, and evi."""
+    """Optionally scale spectral bands and add derived spectral indices."""
     out_vars: dict[str, DataArray] = {}
     scale_f32 = np.float32(scale) if scale is not None else None
     spectral_set = set(GEOMAD_SPECTRAL_BANDS)
@@ -157,11 +165,14 @@ def add_spectral_indices(composite: Dataset, *, scale: float | None = None) -> D
         else:
             out_vars[name] = da
 
-    nir = out_vars["nir"]
-    red = out_vars["red"]
     blue = out_vars["blue"]
+    green = out_vars["green"]
+    red = out_vars["red"]
     rededge1 = out_vars["rededge1"]
+    rededge3 = out_vars["rededge3"]
+    nir = out_vars["nir"]
     swir16 = out_vars["swir16"]
+    swir22 = out_vars["swir22"]
 
     out_vars["ndvi"] = _safe_ratio(nir - red, nir + red)
     out_vars["ndmi"] = _safe_ratio(nir - swir16, nir + swir16)
@@ -170,12 +181,114 @@ def add_spectral_indices(composite: Dataset, *, scale: float | None = None) -> D
         np.float32(2.5) * (nir - red),
         nir + np.float32(6.0) * red - np.float32(7.5) * blue + np.float32(1.0),
     )
+    out_vars["mndwi"] = _safe_ratio(green - swir16, green + swir16)
+    out_vars["nbr"] = _safe_ratio(nir - swir22, nir + swir22)
+    out_vars["nbr2"] = _safe_ratio(swir16 - swir22, swir16 + swir22)
+    out_vars["bsi"] = _safe_ratio(
+        (swir16 + red) - (nir + blue), (swir16 + red) + (nir + blue)
+    )
+    out_vars["cire"] = _safe_ratio(rededge3 - rededge1, rededge1)
+    out_vars["gndvi"] = _safe_ratio(nir - green, nir + green)
 
     return Dataset(out_vars, coords=composite.coords, attrs=composite.attrs)
 
 
-def prepare_geomad_features(ds: Dataset) -> Dataset:
-    """Mask GeoMAD nodata, scale to float32, collapse time, and add indices."""
+def add_focal_stats(
+    ds: Dataset,
+    bands: tuple[str, ...] | list[str] = TEXTURE_SOURCE_BANDS,
+    size: int = 3,
+) -> Dataset:
+    """Add NaN-aware focal mean and std layers for 2D raster bands."""
+    out_vars = dict(ds.data_vars)
+    for band in bands:
+        da = out_vars.get(band)
+        if da is None or da.ndim != 2:
+            continue
+        arr = da.values.astype(np.float64, copy=False)
+        valid = np.isfinite(arr)
+        vals = np.where(valid, arr, 0.0)
+        weights = valid.astype(np.float64)
+
+        sum_w = uniform_filter(weights, size=size, mode="nearest")
+        sum_x = uniform_filter(vals, size=size, mode="nearest")
+        sum_x2 = uniform_filter(vals * vals, size=size, mode="nearest")
+
+        mean = np.full(arr.shape, np.nan, dtype=np.float32)
+        std = np.full(arr.shape, np.nan, dtype=np.float32)
+        ok = valid & (sum_w > 0)
+        mean_ok = sum_x[ok] / sum_w[ok]
+        var_ok = np.maximum(sum_x2[ok] / sum_w[ok] - mean_ok * mean_ok, 0.0)
+        mean[ok] = mean_ok.astype(np.float32)
+        std[ok] = np.sqrt(var_ok).astype(np.float32)
+
+        out_vars[f"{band}_mean_{size}x{size}"] = da.copy(data=mean)
+        out_vars[f"{band}_std_{size}x{size}"] = da.copy(data=std)
+
+    return Dataset(out_vars, coords=ds.coords, attrs=ds.attrs)
+
+
+def _patch_dem_url(url: str) -> str:
+    return url.replace(
+        "s3://copernicus-dem-30m/",
+        "https://copernicus-dem-30m.s3.eu-central-1.amazonaws.com/",
+    )
+
+
+def load_elevation(
+    like: Dataset | DataArray | GeoBox,
+    *,
+    stac_api: str = DEM_STAC_CATALOG,
+    collection: str = DEM_COLLECTION,
+    pool: int = 16,
+) -> DataArray:
+    """Load Copernicus 30 m DEM elevation onto the same grid as `like`."""
+    geobox = like if isinstance(like, GeoBox) else like.odc.geobox
+    searcher = PystacSearcher(catalog=stac_api, collections=[collection])
+    try:
+        items = list(searcher.search(area=geobox))
+    except EmptyCollectionError:
+        items = []
+
+    if not items:
+        return DataArray(
+            np.zeros((geobox.height, geobox.width), dtype=np.float32),
+            dims=("y", "x"),
+            coords={
+                "y": geobox.coords["y"].values,
+                "x": geobox.coords["x"].values,
+            },
+            name="elevation",
+        ).odc.assign_crs(geobox.crs)
+
+    dem = odc.stac.load(
+        items,
+        bands=["data"],
+        like=like,
+        resampling="bilinear",
+        groupby="solar_day",
+        pool=pool,
+        patch_url=_patch_dem_url,
+    )
+    elev = dem["data"]
+    if "time" in elev.dims:
+        elev = (
+            elev.isel(time=0, drop=True)
+            if elev.sizes["time"] == 1
+            else elev.median(dim="time", skipna=True, keep_attrs=True)
+        )
+    return elev.astype(np.float32).fillna(np.float32(0.0)).rename("elevation")
+
+
+def prepare_geomad_features(
+    ds: Dataset,
+    *,
+    elevation: DataArray | None = None,
+    include_elevation: bool = False,
+    dem_stac_api: str = DEM_STAC_CATALOG,
+    dem_collection: str = DEM_COLLECTION,
+    pool: int = 16,
+) -> Dataset:
+    """Mask GeoMAD nodata, scale, collapse time, add indices, texture, and elevation."""
     scale = np.float32(GEOMAD_SCALE)
     spectral_set = set(GEOMAD_SPECTRAL_BANDS)
     mad_set = set(GEOMAD_MAD_BANDS)
@@ -196,7 +309,14 @@ def prepare_geomad_features(ds: Dataset) -> Dataset:
         else:
             composite = composite.median(dim="time", skipna=True, keep_attrs=True)
 
-    return add_spectral_indices(composite, scale=None)
+    features = add_focal_stats(add_spectral_indices(composite, scale=None))
+    if elevation is not None:
+        features["elevation"] = elevation.astype(np.float32)
+    elif include_elevation:
+        features["elevation"] = load_elevation(
+            features, stac_api=dem_stac_api, collection=dem_collection, pool=pool
+        )
+    return features
 
 
 def _resolve_feature_order(
@@ -248,7 +368,7 @@ def _as_uint8_band(
 
 
 class FIProcessor(Processor):
-    """Mask/scale GeoMAD bands, derive indices, and run Random Forest inference."""
+    """Mask/scale GeoMAD bands, derive features, and run Random Forest inference."""
 
     def __init__(
         self,
@@ -256,12 +376,18 @@ class FIProcessor(Processor):
         send_area_to_processor: bool = True,
         batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
         mask_gadm: bool = True,
+        dem_stac_api: str = DEM_STAC_CATALOG,
+        dem_collection: str = DEM_COLLECTION,
+        pool: int = 16,
         **kwargs,
     ) -> None:
         super().__init__(send_area_to_processor, **kwargs)
         self.model_local_path = Path(model_local_path)
         self.batch_size = batch_size
         self.mask_gadm = mask_gadm
+        self.dem_stac_api = dem_stac_api
+        self.dem_collection = dem_collection
+        self.pool = pool
 
         self.model = joblib.load(self.model_local_path)
         classes = np.asarray(self.model.classes_)
@@ -277,6 +403,14 @@ class FIProcessor(Processor):
                 f"with nodata={UINT8_NODATA}"
             )
         self._classes_u8 = classes.astype(np.uint8)
+        if hasattr(self.model, "feature_names_in_"):
+            self.needs_elevation = any(
+                str(col).lower() == "elevation" for col in self.model.feature_names_in_
+            )
+        else:
+            self.needs_elevation = getattr(
+                self.model, "n_features_in_", len(FEATURE_NAMES)
+            ) == len(FEATURE_NAMES)
 
     def predict_features(
         self, features_ds: Dataset, area: GeoBox | None = None
@@ -337,7 +471,54 @@ class FIProcessor(Processor):
     def process(self, xr: Dataset, area: GeoBox | None = None) -> Dataset:
         if "time" in xr.dims and xr.sizes["time"] == 0:
             raise EmptyCollectionError("No GeoMAD timesteps loaded")
-        return self.predict_features(prepare_geomad_features(xr), area=area)
+        features = prepare_geomad_features(
+            xr,
+            include_elevation=self.needs_elevation,
+            dem_stac_api=self.dem_stac_api,
+            dem_collection=self.dem_collection,
+            pool=self.pool,
+        )
+        return self.predict_features(features, area=area)
+
+
+class FIStacCreator(StacCreator):
+    """Attach STAC Classification Extension metadata to `classification`."""
+
+    def __init__(
+        self,
+        *args,
+        classification_classes: list[dict] | None = None,
+        classification_asset: str = "classification",
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._classification_classes = classification_classes
+        self._classification_asset = classification_asset
+
+    def process(self, data, item_id, **kwargs):
+        item = super().process(data, item_id, **kwargs)
+        asset = item.assets.get(self._classification_asset)
+        if asset is not None and self._classification_classes:
+            if CLASSIFICATION_SCHEMA not in item.stac_extensions:
+                item.stac_extensions.append(CLASSIFICATION_SCHEMA)
+            bands = asset.extra_fields.get("raster:bands")
+            if isinstance(bands, list) and bands:
+                bands[0]["classification:classes"] = self._classification_classes
+            else:
+                asset.extra_fields["classification:classes"] = (
+                    self._classification_classes
+                )
+        return item
+
+
+def make_per_variable_writer(base_writer, per_variable_kwargs: dict[str, dict]):
+    """Wrap a COG writer function with per-variable keyword overrides."""
+
+    def _write(da: DataArray, *args, **kwargs):
+        merged = {**kwargs, **per_variable_kwargs.get(str(da.name), {})}
+        return base_writer(da, *args, **merged)
+
+    return _write
 
 
 class FIPostProcessor(Processor):

@@ -6,13 +6,12 @@ import re
 import tempfile
 
 import boto3
-from dep_tools.aws import object_exists
+from dep_tools.aws import object_exists, write_to_s3
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.grids import PACIFIC_GRID_10
 from dep_tools.loaders import OdcLoader
 from dep_tools.namers import S3ItemPath
 from dep_tools.searchers import PystacSearcher
-from dep_tools.stac_utils import StacCreator
 from dep_tools.task import AwsStacTask as Task
 from dep_tools.writers import AwsDsCogWriter
 from odc.stac import configure_rio
@@ -27,12 +26,16 @@ from stac_metadata import (
     GEOMAD_LOAD_BANDS,
     SENSOR_COMMON_PROPERTIES,
     build_asset_overrides,
+    build_classification_classes,
 )
 from utils import (
     DEFAULT_MODEL_NAME,
     FIPostProcessor,
     FIProcessor,
+    FIStacCreator,
+    UINT8_NODATA,
     fetch_and_extract_model,
+    make_per_variable_writer,
     resolve_model_s3_uri,
 )
 
@@ -193,6 +196,7 @@ def main(
             model_local_path=model_local_path,
             send_area_to_processor=mask_gadm,
             mask_gadm=mask_gadm,
+            pool=pool,
         )
         model_features = (
             [str(col) for col in processor.model.feature_names_in_]
@@ -201,7 +205,18 @@ def main(
         )
 
         writer = AwsDsCogWriter(
-            itempath, write_multithreaded=True, compress="zstd", predictor=2
+            itempath,
+            write_multithreaded=True,
+            write_function=make_per_variable_writer(
+                write_to_s3,
+                {
+                    "classification": {"overview_resampling": "nearest"},
+                    "probability": {"overview_resampling": "average"},
+                },
+            ),
+            compress="zstd",
+            predictor=2,
+            overview_resampling="nearest",
         )
         run_parameters = build_run_parameters(
             stac_api=stac_api,
@@ -211,10 +226,13 @@ def main(
             model_path=resolved_model_ref,
             features=model_features,
         )
-        stac_creator = StacCreator(
+        stac_creator = FIStacCreator(
             itempath=itempath,
             with_raster=True,
             asset_overrides=build_asset_overrides(),
+            classification_classes=build_classification_classes(
+                processor.model.classes_, nodata=UINT8_NODATA
+            ),
             processing=processing,
             parameters=run_parameters,
             thumbnail=None,
