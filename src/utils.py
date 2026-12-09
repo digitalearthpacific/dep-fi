@@ -28,7 +28,7 @@ PROBABILITY_SCALE = 0.01
 DEFAULT_MODEL_BUCKET = "dep-public-staging"
 DEFAULT_MODEL_PREFIX = "dep_s2_fi/models"
 DEFAULT_INFERENCE_BATCH_SIZE = 250_000
-DEFAULT_MEDIAN_CHUNK_SIZE = 512
+DEFAULT_MEDIAN_CHUNK_SIZE = 1200
 S2_REFLECTANCE_BANDS = (
     "coastal",
     "blue",
@@ -291,24 +291,47 @@ def fetch_and_extract_model(
     return downloaded
 
 
+def _nanmedian_nonzero(block: np.ndarray) -> np.ndarray:
+    arr = block.astype(np.float32, copy=True)
+    arr[arr == 0] = np.nan
+    with np.errstate(all="ignore"):
+        return np.nanmedian(arr, axis=0).astype(np.float32, copy=False)
+
+
 def compute_median_composite(
     ds: Dataset, median_chunk_size: int = DEFAULT_MEDIAN_CHUNK_SIZE
 ) -> Dataset:
     """Compute a per-pixel temporal median over non-zero observations as float32."""
-    masked_vars = {
-        name: da.astype("float32").where(da != 0) for name, da in ds.data_vars.items()
-    }
-    masked = Dataset(masked_vars, coords=ds.coords, attrs=ds.attrs)
-
-    if bool(masked.chunks):
+    if bool(ds.chunks):
         rechunks: dict[str, int] = {"time": -1}
-        if "y" in masked.sizes:
-            rechunks["y"] = max(1, min(median_chunk_size, masked.sizes["y"]))
-        if "x" in masked.sizes:
-            rechunks["x"] = max(1, min(median_chunk_size, masked.sizes["x"]))
-        masked = masked.chunk(rechunks)
+        for dim in ("y", "x"):
+            if dim in ds.sizes:
+                target = max(1, min(median_chunk_size, ds.sizes[dim]))
+                if dim not in ds.chunks or max(ds.chunks[dim]) > target:
+                    rechunks[dim] = target
+        ds = ds.chunk(rechunks)
 
-    return masked.median(dim="time", skipna=True, keep_attrs=True).compute()
+    out_vars: dict[str, DataArray] = {}
+    for name, da in ds.data_vars.items():
+        if da.chunks is not None:
+            if da.get_axis_num("time") != 0:
+                other_dims = [d for d in da.dims if d != "time"]
+                da = da.transpose("time", *other_dims)
+            med_data = da.data.map_blocks(
+                _nanmedian_nonzero, dtype=np.float32, drop_axis=0
+            )
+        else:
+            med_data = _nanmedian_nonzero(
+                np.moveaxis(da.values, da.get_axis_num("time"), 0)
+            )
+        out_dims = [d for d in da.dims if d != "time"]
+        out_coords = {k: v for k, v in da.coords.items() if "time" not in v.dims}
+        out_vars[name] = DataArray(
+            med_data, dims=out_dims, coords=out_coords, attrs=da.attrs
+        )
+
+    out_coords = {k: v for k, v in ds.coords.items() if "time" not in v.dims}
+    return Dataset(out_vars, coords=out_coords, attrs=ds.attrs).compute()
 
 
 def _safe_ratio(num: DataArray, denom: DataArray) -> DataArray:

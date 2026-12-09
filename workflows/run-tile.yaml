@@ -54,11 +54,11 @@ spec:
       - name: model-s3-path
         value: "s3://dep-public-staging/dep_s2_fi/models/2026-08-12-run1.joblib.zip"
       - name: n-workers
-        value: "2"
+        value: "1"
       - name: threads-per-worker
         value: "16"
       - name: memory-limit
-        value: "24GB"
+        value: "64GB"
       - name: decimated
         value: "--no-decimated"
       - name: overwrite
@@ -77,10 +77,10 @@ spec:
         resources:
           requests:
             cpu: "16"
-            memory: "48Gi"
+            memory: "80Gi"
           limits:
             cpu: "16"
-            memory: "64Gi"
+            memory: "96Gi"
         env:
           - name: DEBIAN_FRONTEND
             value: "noninteractive"

@@ -179,7 +179,7 @@ def main(
     memory_limit: str = "50GB",
     n_workers: int = 2,
     threads_per_worker: int = 32,
-    xy_chunk_size: int = 3201,
+    xy_chunk_size: int = 1200,
     decimated: bool = False,
     overwrite: Annotated[bool, typer.Option()] = False,
     public_url_prefix: Annotated[
