@@ -1,7 +1,13 @@
+from collections.abc import Iterable
 from copy import deepcopy
 
 DEFAULT_STAC_CATALOG = "https://stac.staging.digitalearthpacific.io"
 DEFAULT_COLLECTION = "dep_s2_geomad"
+DEM_STAC_CATALOG = "https://earth-search.aws.element84.com/v1"
+DEM_COLLECTION = "cop-dem-glo-30"
+CLASSIFICATION_SCHEMA = (
+    "https://stac-extensions.github.io/classification/v2.0.0/schema.json"
+)
 
 GEOMAD_SPECTRAL_BANDS = [
     "coastal",
@@ -22,9 +28,31 @@ GEOMAD_MAD_BANDS = ["emad", "smad", "bcmad"]
 
 GEOMAD_LOAD_BANDS = [*GEOMAD_SPECTRAL_BANDS, *GEOMAD_MAD_BANDS]
 
-SPECTRAL_INDICES = ["ndvi", "ndmi", "ndre", "evi"]
+SPECTRAL_INDICES = [
+    "ndvi",
+    "ndmi",
+    "ndre",
+    "evi",
+    "mndwi",
+    "nbr",
+    "nbr2",
+    "bsi",
+    "cire",
+    "gndvi",
+]
 
-FEATURE_NAMES = [*GEOMAD_LOAD_BANDS, *SPECTRAL_INDICES]
+TEXTURE_SOURCE_BANDS = ["ndvi", "swir16", "emad"]
+TEXTURE_FEATURES = [
+    f"{band}_{stat}_3x3" for band in TEXTURE_SOURCE_BANDS for stat in ("mean", "std")
+]
+TERRAIN_FEATURES = ["elevation"]
+
+FEATURE_NAMES = [
+    *GEOMAD_LOAD_BANDS,
+    *SPECTRAL_INDICES,
+    *TEXTURE_FEATURES,
+    *TERRAIN_FEATURES,
+]
 
 CLASS_NAMES = {
     1: "Acacia Mangium",
@@ -87,9 +115,9 @@ FI_PROCESSING = {
         "Digital Earth Pacific Sentinel-2 GeoMAD ({collection} from {stac_api}) "
         "spectral and MAD bands are masked for band-specific nodata (0 spectral, "
         "65535 MAD), scaled by 0.0001 to surface reflectance, augmented with "
-        "ndvi, ndmi, ndre, and evi spectral indices, masked to Pacific land "
-        "areas with GADM (mask_to_gadm), and classified using a Random Forest "
-        "model."
+        "spectral indices, 3x3 focal texture stats, and Copernicus 30 m DEM "
+        "elevation, masked to Pacific land areas with GADM (mask_to_gadm), and "
+        "classified using a Random Forest model."
     ),
 }
 
@@ -97,3 +125,34 @@ FI_PROCESSING = {
 def build_asset_overrides() -> dict[str, dict]:
     """Return a fresh copy of STAC asset metadata overrides."""
     return deepcopy(FI_ASSET_METADATA)
+
+
+def build_classification_classes(
+    class_ids: Iterable[int] | None = None,
+    nodata: int = 255,
+) -> list[dict]:
+    """Build STAC Classification Extension class objects for STAC Browser legends."""
+    ids = sorted(CLASS_NAMES if class_ids is None else (int(c) for c in class_ids))
+    classes = []
+    for cid in ids:
+        if cid == int(nodata):
+            continue
+        title = CLASS_NAMES.get(cid, f"Class {cid}")
+        r, g, b = CLASS_COLORS.get(cid, (128, 128, 128))
+        classes.append(
+            {
+                "value": cid,
+                "name": title.lower().replace(" ", "-"),
+                "description": title,
+                "color_hint": f"{r:02X}{g:02X}{b:02X}",
+            }
+        )
+    classes.append(
+        {
+            "value": int(nodata),
+            "name": "nodata",
+            "description": "NoData",
+            "nodata": True,
+        }
+    )
+    return classes
