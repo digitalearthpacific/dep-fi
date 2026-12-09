@@ -1,17 +1,11 @@
-from dataclasses import dataclass
 from datetime import datetime as DateTime, timezone
 import json
 from logging import INFO, Formatter, Logger, LogRecord, StreamHandler, getLogger
-import os
 from pathlib import Path
 import re
 import tempfile
 
-os.environ.setdefault("FRISKY_SUMMARY", "off")
-os.environ.setdefault("GDAL_CACHEMAX", "128")
-
 import boto3
-from dask.distributed import Client
 from dep_tools.aws import object_exists
 from dep_tools.exceptions import EmptyCollectionError
 from dep_tools.grids import PACIFIC_GRID_10
@@ -21,25 +15,23 @@ from dep_tools.searchers import PystacSearcher
 from dep_tools.stac_utils import StacCreator
 from dep_tools.task import AwsStacTask as Task
 from dep_tools.writers import AwsDsCogWriter
-
-try:
-    from frisky import hijack
-except ImportError:
-    hijack = None
 from odc.stac import configure_rio
 import typer
 from typing_extensions import Annotated
 
 from stac_metadata import (
+    DEFAULT_COLLECTION,
+    DEFAULT_STAC_CATALOG,
+    FEATURE_NAMES,
     FI_PROCESSING,
-    S2_LOAD_BANDS,
+    GEOMAD_LOAD_BANDS,
     SENSOR_COMMON_PROPERTIES,
     build_asset_overrides,
 )
 from utils import (
+    DEFAULT_MODEL_NAME,
     FIPostProcessor,
     FIProcessor,
-    Sentinel2Loader,
     fetch_and_extract_model,
     resolve_model_s3_uri,
 )
@@ -60,7 +52,6 @@ class JsonFormatter(Formatter):
             "level": record.levelname,
             "logger": record.name,
             "tile_id": self.tile_id,
-            # getMessage() stringifies non-str messages, e.g. the lists dep-tools logs
             "message": record.getMessage(),
         }
         if record.exc_info:
@@ -85,88 +76,38 @@ def _parse_tile_id(tile_id: str) -> tuple[int, ...]:
     return tuple(int(i) for i in re.split(r"[,_]", tile_id))
 
 
-def _normalize_period(datetime: str) -> str:
-    """Normalize a bare 4-digit year (e.g. '2025') to '2025-02-01/2025-11-30'."""
-    if re.fullmatch(r"\d{4}", datetime):
-        return f"{datetime}-02-01/{datetime}-11-30"
-    return datetime
-
-
-@dataclass
-class _ProductConfig:
-    collection: str
-    bands: list[str]
-    drop_vars: list[str]
-    searcher: PystacSearcher
-    loader: OdcLoader
-    processing: dict[str, str] | None
-
-
-def _configure_product(
-    base_product: str,
-    datetime: str,
-    xy_chunk_size: int,
-    include_s2_jp2: bool,
-    use_collection_one: bool,
-    log: Logger,
-) -> _ProductConfig:
-    if base_product != "s2":
-        raise ValueError(f"Base product {base_product!r} not supported")
-
-    log.info("Configuring Sentinel-2 Forest Invasives process")
-    collection = "sentinel-2-c1-l2a" if use_collection_one else "sentinel-2-l2a"
-    log.info(f"Using collection {collection}")
-    chunks = dict(time=1, x=xy_chunk_size, y=xy_chunk_size)
-    bands = list(S2_LOAD_BANDS)
-
-    return _ProductConfig(
-        collection=collection,
-        bands=bands,
-        drop_vars=["scl"],
-        searcher=PystacSearcher(
-            catalog="https://earth-search.aws.element84.com/v1/",
-            collections=[collection],
-            datetime=datetime,
-        ),
-        loader=Sentinel2Loader(
-            bands=bands,
-            chunks=chunks,
-            groupby="solar_day",
-            fail_on_error=True,
-            nodata=0,
-            include_jp2=include_s2_jp2,
-            log=log,
-        ),
-        processing={
-            k: v.format(collection=collection) for k, v in FI_PROCESSING.items()
-        },
+def build_searcher_and_loader(
+    stac_api: str, collection: str, datetime: str, pool: int
+) -> tuple[PystacSearcher, OdcLoader]:
+    """Create the STAC searcher and OdcLoader for GeoMAD inference."""
+    searcher = PystacSearcher(
+        catalog=stac_api,
+        collections=[collection],
+        datetime=datetime,
     )
+    # Omit global nodata=0 so MAD bands keep nodata=65535 intact for masking.
+    loader = OdcLoader(
+        bands=list(GEOMAD_LOAD_BANDS),
+        pool=pool,
+        groupby="solar_day",
+        fail_on_error=True,
+    )
+    return searcher, loader
 
 
-def _build_run_parameters(
-    base_product: str,
+def build_run_parameters(
+    stac_api: str,
     collection: str,
-    processor: FIProcessor,
     decimated: bool,
-    include_s2_jp2: bool,
     model_path: str,
+    features: list[str],
 ) -> dict:
-    # Format ops as strings ("opening(3)") rather than mixed [str, int]
-    # lists so Arrow / stac-geoparquet (rustac) can infer a homogeneous type.
-    mask_filters = {
-        ", ".join(k) if isinstance(k, tuple) else k: [
-            f"{op}({radius})" for op, radius in v
-        ]
-        for k, v in processor.mask_filters.items()
-    }
     return {
-        "base_product": base_product,
+        "stac_api": stac_api,
         "collection": collection,
-        "min_timesteps": processor.min_timesteps,
         "decimated": decimated,
-        "include_s2_jp2": include_s2_jp2,
         "model_s3_path": model_path,
-        "mask_filters": mask_filters,
+        "features": list(features),
     }
 
 
@@ -175,11 +116,10 @@ def main(
     datetime: Annotated[str, typer.Option()],
     version: Annotated[str, typer.Option()],
     output_bucket: Annotated[str, typer.Option()],
-    base_product: str = "s2",
-    memory_limit: str = "50GB",
-    n_workers: int = 2,
-    threads_per_worker: int = 32,
-    xy_chunk_size: int = 1200,
+    stac_api: Annotated[str, typer.Option()] = DEFAULT_STAC_CATALOG,
+    collection: Annotated[str, typer.Option()] = DEFAULT_COLLECTION,
+    model_s3_path: Annotated[str, typer.Option()] = DEFAULT_MODEL_NAME,
+    pool: Annotated[int, typer.Option()] = 16,
     decimated: bool = False,
     overwrite: Annotated[bool, typer.Option()] = False,
     public_url_prefix: Annotated[
@@ -192,34 +132,15 @@ def main(
             )
         ),
     ] = None,
-    include_s2_jp2: Annotated[
-        bool,
-        typer.Option(
-            help=(
-                "Use Sentinel-2 scenes that Earth Search only has as JP2s (e.g. "
-                "MGRS squares 1KAV and 1KAA, on the antimeridian), with ESA's "
-                "+1000 offset removed. They fill a strip that otherwise has no "
-                "data, from few scenes. Turn off to leave them out."
-            )
-        ),
-    ] = True,
-    use_collection_one: Annotated[bool, typer.Option()] = False,
-    min_timesteps: Annotated[int, typer.Option()] = 5,
-    model_s3_path: Annotated[str, typer.Option()] = "RF_Invasives_2025.zip",
 ) -> None:
     log = get_logger(tile_id)
-    log.info("Starting processing.")
+    log.info(f"Starting GeoMAD Forest Invasives ({collection} @ {stac_api})")
 
-    period = _normalize_period(datetime)
-
-    product = _configure_product(
-        base_product=base_product,
-        datetime=period,
-        xy_chunk_size=xy_chunk_size,
-        include_s2_jp2=include_s2_jp2,
-        use_collection_one=use_collection_one,
-        log=log,
-    )
+    searcher, loader = build_searcher_and_loader(stac_api, collection, datetime, pool)
+    processing = {
+        k: v.format(collection=collection, stac_api=stac_api)
+        for k, v in FI_PROCESSING.items()
+    }
 
     tile_index = _parse_tile_id(tile_id)
     geobox = PACIFIC_GRID_10.tile_geobox(tile_index)
@@ -229,13 +150,8 @@ def main(
     else:
         log.info("Running at 10 m")
 
-    # Requester pays is needed for Earth Search's antimeridian JP2 scenes
-    # (UTM zone 1 AV/AA in sentinel-s2-l2a). Use configure_rio (not
-    # configure_s3_access) so boto3 refreshes STS/IRSA credentials automatically.
-    log.info("Configuring S3 access")
     configure_rio(
         cloud_defaults=True,
-        aws={"requester_pays": True},
         GDAL_CACHEMAX=128 * 1024 * 1024,
         GDAL_HTTP_MAX_RETRY="10",
         GDAL_HTTP_RETRY_DELAY="2",
@@ -243,11 +159,10 @@ def main(
 
     itempath = S3ItemPath(
         bucket=output_bucket,
-        sensor=base_product,
+        sensor="s2",
         dataset_id="fi",
         version=version,
-        time=period,
-        # Empty string (e.g. an unset Argo parameter) means use the default
+        time=datetime,
         full_path_prefix=(
             public_url_prefix.rstrip("/") + "/" if public_url_prefix else None
         ),
@@ -271,66 +186,49 @@ def main(
         model_local_path = fetch_and_extract_model(model_s3_path, tmpdir)
         log.info(f"Loaded model file at {model_local_path}")
 
-        processor = FIProcessor(
-            model_local_path=model_local_path,
-            min_timesteps=min_timesteps,
-            drop_vars=product.drop_vars,
+        processor = FIProcessor(model_local_path=model_local_path)
+        model_features = (
+            [str(col) for col in processor.model.feature_names_in_]
+            if hasattr(processor.model, "feature_names_in_")
+            else list(FEATURE_NAMES)
         )
 
         writer = AwsDsCogWriter(
             itempath, write_multithreaded=True, compress="zstd", predictor=2
         )
-
-        run_parameters = _build_run_parameters(
-            base_product=base_product,
-            collection=product.collection,
-            processor=processor,
+        run_parameters = build_run_parameters(
+            stac_api=stac_api,
+            collection=collection,
             decimated=decimated,
-            include_s2_jp2=include_s2_jp2,
             model_path=resolved_model_ref,
+            features=model_features,
         )
-
         stac_creator = StacCreator(
             itempath=itempath,
             with_raster=True,
             asset_overrides=build_asset_overrides(),
-            processing=product.processing,
+            processing=processing,
             parameters=run_parameters,
             thumbnail=None,
         )
         post_processor = FIPostProcessor(
-            extra_stac_properties=SENSOR_COMMON_PROPERTIES.get(base_product),
+            extra_stac_properties=SENSOR_COMMON_PROPERTIES["s2"],
         )
 
         try:
-            with Client(
-                n_workers=n_workers,
-                threads_per_worker=threads_per_worker,
-                memory_limit=memory_limit,
-            ) as client:
-                if hijack is not None:
-                    client = hijack(client)
-                    engine = "Frisky"
-                else:
-                    engine = "Dask"
-                log.info(
-                    f"Started {engine} client with {n_workers} workers "
-                    f"and {threads_per_worker} threads with {memory_limit} memory "
-                    f"(dashboard: {client.dashboard_link})"
-                )
-                paths = Task(
-                    itempath=itempath,
-                    id=tile_index,
-                    area=geobox,
-                    searcher=product.searcher,
-                    loader=product.loader,
-                    processor=processor,
-                    writer=writer,
-                    logger=log,
-                    post_processor=post_processor,
-                    stac_creator=stac_creator,
-                    period=period,
-                ).run()
+            paths = Task(
+                itempath=itempath,
+                id=tile_index,
+                area=geobox,
+                searcher=searcher,
+                loader=loader,
+                processor=processor,
+                writer=writer,
+                logger=log,
+                post_processor=post_processor,
+                stac_creator=stac_creator,
+                period=datetime,
+            ).run()
         except EmptyCollectionError:
             log.info("No items found for this tile")
             raise typer.Exit()

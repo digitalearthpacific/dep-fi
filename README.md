@@ -2,34 +2,23 @@
 
 Pipeline for generating Digital Earth Pacific Forest Invasives (`dep_s2_fi`)
 classification and probability Cloud-Optimized GeoTIFFs and STAC metadata from
-Sentinel-2 Level-2A imagery.
+annual Sentinel-2 GeoMAD (`dep_s2_geomad`) composites.
 
-## Processing Overview
+## Iterative Training Workflow (`training/`)
 
-1. Load Sentinel-2 L2A scenes from Earth Search for February 1 through November 30
-   of the target year (when a bare 4-digit year is supplied) or an explicit
-   STAC datetime interval.
-2. Apply Scene Classification Layer (SCL) cloud masking with morphological
-   opening, closing, and dilation.
-3. Compute a temporal median composite over clear observations, excluding `0`
-   nodata values.
-4. Scale reflectance bands (`blue`, `green`, `red`, `rededge1`, `rededge2`,
-   `rededge3`, `nir`, `nir09`, `swir16`, `swir22`) to `[0, 1]` and derive
-   `ndvi`, `ndmi`, `ndre`, and `evi`.
-5. Download and extract the scikit-learn Random Forest model from S3
-   (`s3://dep-public-staging/dep_s2_fi/models/<model_s3_path>` by default) and
-   predict:
-   - `classification` (`uint8`, `nodata = 255`)
-   - `probability` (`uint8`, `0-100` representing `0.00-1.00` with
-     `scales = 0.01`, `nodata = 255`)
+1. **[merge_training_data.ipynb](training/merge_training_data.ipynb)** — Harmonize raw field GeoJSONs into [training/2027_12_all.geojson](training/2027_12_all.geojson).
+2. **[extract_geomad_data.ipynb](training/extract_geomad_data.ipynb)** — Sample 15 GeoMAD bands + 4 spectral indices (`19` features) per 10 km cluster into Parquet.
+3. **[train_geomad_model.ipynb](training/train_geomad_model.ipynb)** — Benchmark `all_19` vs `core_14`, fit the Random Forest model, and optionally upload `.joblib.zip` to S3.
+4. **[predict_geomad_tile.ipynb](training/predict_geomad_tile.ipynb)** — Preview predictions and export COGs on a single tile locally before running regionally on Argo.
 
-## Usage
+## Regional Inference (`src/run_tasks.py`)
 
 ```bash
 python src/run_tasks.py \
-  --tile-id 12,34 \
+  --tile-id 64,20 \
   --datetime 2025 \
   --version 0.0.1 \
-  --output-bucket my-output-bucket \
-  --model-s3-path RF_Invasives_2025.zip
+  --output-bucket dep-public-staging \
+  --stac-api https://stac.staging.digitalearthpacific.io \
+  --model-s3-path s3://dep-public-staging/dep_s2_fi/models/geomad-0.0.0.joblib.zip
 ```

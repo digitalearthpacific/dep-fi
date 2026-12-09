@@ -1,4 +1,4 @@
-# Argo Workflow to run Forest Invasives tile inference (`src/run_tasks.py`)
+# Argo Workflow to run Forest Invasives GeoMAD tile inference (`src/run_tasks.py`)
 # on DEP Staging, bootstrapping code from S3 on top of ghcr.io/osgeo/gdal
 # until a dedicated Docker image build is wired up.
 #
@@ -51,14 +51,14 @@ spec:
         value: "0.0.1"
       - name: output-bucket
         value: "dep-public-staging"
+      - name: stac-api
+        value: "https://stac.staging.digitalearthpacific.io"
+      - name: collection
+        value: "dep_s2_geomad"
       - name: model-s3-path
-        value: "s3://dep-public-staging/dep_s2_fi/models/2026-08-12-run1.joblib.zip"
-      - name: n-workers
-        value: "1"
-      - name: threads-per-worker
+        value: "s3://dep-public-staging/dep_s2_fi/models/geomad-0.0.0.joblib.zip"
+      - name: pool
         value: "16"
-      - name: memory-limit
-        value: "64GB"
       - name: decimated
         value: "--no-decimated"
       - name: overwrite
@@ -76,11 +76,11 @@ spec:
         command: [bash]
         resources:
           requests:
-            cpu: "16"
-            memory: "80Gi"
+            cpu: "8"
+            memory: "24Gi"
           limits:
-            cpu: "16"
-            memory: "96Gi"
+            cpu: "8"
+            memory: "32Gi"
         env:
           - name: DEBIAN_FRONTEND
             value: "noninteractive"
@@ -88,8 +88,6 @@ spec:
             value: "1"
           - name: UV_NO_CACHE
             value: "1"
-          - name: FRISKY_SUMMARY
-            value: "off"
           - name: GDAL_CACHEMAX
             value: "128"
           - name: MALLOC_TRIM_THRESHOLD_
@@ -143,9 +141,9 @@ spec:
             --datetime "{{ workflow.parameters.datetime }}" \
             --version "{{ workflow.parameters.version }}" \
             --output-bucket "{{ workflow.parameters.output-bucket }}" \
+            --stac-api "{{ workflow.parameters.stac-api }}" \
+            --collection "{{ workflow.parameters.collection }}" \
             --model-s3-path "{{ workflow.parameters.model-s3-path }}" \
-            --n-workers "{{ workflow.parameters.n-workers }}" \
-            --threads-per-worker "{{ workflow.parameters.threads-per-worker }}" \
-            --memory-limit "{{ workflow.parameters.memory-limit }}" \
+            --pool "{{ workflow.parameters.pool }}" \
             "{{ workflow.parameters.decimated }}" \
             "{{ workflow.parameters.overwrite }}"

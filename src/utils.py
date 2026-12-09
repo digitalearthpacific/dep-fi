@@ -1,214 +1,35 @@
-from logging import Logger, getLogger
 from pathlib import Path
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
 import boto3
+from botocore import UNSIGNED
+from botocore.config import Config
+from botocore.exceptions import ClientError, NoCredentialsError
 import joblib
 import numpy as np
 import odc.geo.xr  # noqa: F401  registers the .odc accessor
 import pandas as pd
 from dep_tools.exceptions import EmptyCollectionError
-from dep_tools.loaders import OdcLoader
 from dep_tools.processors import Processor
-from odc.algo import erase_bad, mask_cleanup
 from xarray import DataArray, Dataset
 
-from stac_metadata import FEATURE_NAMES, S2_FEATURE_BANDS
+from stac_metadata import (
+    FEATURE_NAMES,
+    GEOMAD_MAD_BANDS,
+    GEOMAD_SPECTRAL_BANDS,
+)
 
-# ESA adds 1000 to Sentinel-2 L2A reflectance from processing baseline 04.00
-# (January 2022) on. Earth Search's COGs have it removed; the original JP2s don't.
-BOA_OFFSET = 1000
-BOA_OFFSET_BASELINE = 4.0
-
-REFLECTANCE_SCALE = 10000.0
+GEOMAD_SCALE = 0.0001
+SPECTRAL_NODATA = 0
+MAD_NODATA = 65535
 UINT8_NODATA = 255
 PROBABILITY_SCALE = 0.01
 
 DEFAULT_MODEL_BUCKET = "dep-public-staging"
 DEFAULT_MODEL_PREFIX = "dep_s2_fi/models"
+DEFAULT_MODEL_NAME = "geomad-0.0.0.joblib.zip"
 DEFAULT_INFERENCE_BATCH_SIZE = 250_000
-DEFAULT_MEDIAN_CHUNK_SIZE = 1200
-S2_REFLECTANCE_BANDS = (
-    "coastal",
-    "blue",
-    "green",
-    "red",
-    "rededge1",
-    "rededge2",
-    "rededge3",
-    "nir",
-    "nir08",
-    "nir09",
-    "swir16",
-    "swir22",
-)
-
-SCL_VALUES = {
-    "saturated or defective": 1,
-    "cloud shadows": 3,
-    "cloud medium probability": 8,
-    "cloud high probability": 9,
-    "thin cirrus": 10,
-}
-
-DEFAULT_S2_MASK_FILTERS = {
-    "saturated or defective": [],
-    ("cloud medium probability", "cloud high probability"): [
-        ["opening", 3],
-        ["closing", 3],
-        ["dilation", 3],
-    ],
-}
-
-
-def is_jp2(item) -> bool:
-    """Whether a Sentinel-2 L2A STAC Item's band assets are ESA's original JP2s
-    rather than COGs. (Items with COGs also list the JP2s, as extra
-    `<band>-jp2` assets.)"""
-    return item.assets["red"].href.endswith(".jp2")
-
-
-def has_boa_offset(item) -> bool:
-    """Whether a Sentinel-2 L2A STAC Item's data still includes ESA's +1000
-    offset: its band assets are JP2s, from baseline 04.00 or later."""
-    baseline = float(item.properties.get("s2:processing_baseline", 0))
-    return is_jp2(item) and baseline >= BOA_OFFSET_BASELINE
-
-
-def remove_boa_offset(ds: Dataset) -> Dataset:
-    """Subtract ESA's +1000 offset from the reflectance bands of `ds`. Nodata
-    (0) stays 0 and valid values stay at least 1. The scl band is untouched."""
-    for name, band in ds.data_vars.items():
-        if name == "scl":
-            continue
-        fixed = (band.clip(min=BOA_OFFSET + 1) - BOA_OFFSET).where(band > 0, 0)
-        ds[name] = fixed.astype(band.dtype).assign_attrs(band.attrs)
-        ds[name].encoding = band.encoding
-    return ds
-
-
-def merge_by_solar_day(first: Dataset, second: Dataset, longitude: float) -> Dataset:
-    """Merge two datasets into one observation per solar day, taking `first`
-    where it has data and `second` where it is nodata (0)."""
-    offset = np.timedelta64(int(longitude / 15 * 3600), "s")
-
-    def by_day(ds):
-        return ds.assign_coords(time=(ds.time + offset).dt.floor("D"))
-
-    first, second = by_day(first), by_day(second)
-    days = np.union1d(first.time.values, second.time.values)
-    first = first.reindex(time=days, fill_value=0)
-    second = second.reindex(time=days, fill_value=0)
-    merged = first.where(first != 0, second)
-    for name in merged.data_vars:
-        merged[name].encoding = first[name].encoding
-    return merged.chunk(time=1)
-
-
-class Sentinel2Loader(OdcLoader):
-    """An OdcLoader that makes Earth Search's JP2-only Sentinel-2 scenes match
-    its COGs.
-
-    Earth Search has no COGs for some MGRS squares (e.g. 1KAV and 1KAA, on the
-    antimeridian); their Items point at ESA's original JP2s, which still include
-    the +1000 reflectance offset (see :func:`has_boa_offset`). Those scenes are
-    loaded separately, the offset is removed, and they fill in where the COG
-    scenes have no data for the same solar day.
-
-    Args:
-        include_jp2: Set to False to leave the JP2-only scenes out altogether.
-        log: Logger for warnings about skipped items.
-        **kwargs: Passed to :class:`OdcLoader`.
-    """
-
-    def __init__(self, include_jp2: bool = True, log: Logger | None = None, **kwargs):
-        super().__init__(**kwargs)
-        self._include_jp2 = include_jp2
-        self._log = log if log is not None else getLogger("FI")
-
-    def load(self, items, areas=None):
-        items = list(items)
-        broken = [i for i in items if "red" not in i.assets]
-        if broken:
-            for item in broken:
-                self._log.warning(
-                    f"Skipping item {item.id} with no 'red' asset: {item.get_self_href()}"
-                )
-            items = [i for i in items if "red" in i.assets]
-            if not items:
-                raise EmptyCollectionError("No items with a 'red' asset")
-        if not self._include_jp2:
-            items = [i for i in items if not is_jp2(i)]
-            if not items:
-                raise EmptyCollectionError("No items left without the JP2-only scenes")
-        offset_items = [i for i in items if has_boa_offset(i)]
-        other_items = [i for i in items if not has_boa_offset(i)]
-        if not offset_items:
-            return super().load(items, areas)
-
-        fixed = remove_boa_offset(super().load(offset_items, areas))
-        if not other_items:
-            return fixed
-        longitude = areas.extent.centroid.to_crs("EPSG:4326").coords[0][0]
-        return merge_by_solar_day(super().load(other_items, areas), fixed, longitude)
-
-
-def _max_filter_depth(mask_filters: dict) -> int:
-    """Return the maximum morphological cleanup radius in pixels across filters."""
-    return max(
-        (
-            sum(int(op[1]) for op in ops if len(op) >= 2)
-            for ops in mask_filters.values()
-        ),
-        default=0,
-    )
-
-
-def _merge_small_chunks(chunks: tuple[int, ...], min_chunk: int) -> tuple[int, ...]:
-    """Fold spatial chunks smaller than `min_chunk` into an adjacent chunk."""
-    merged = list(chunks)
-    i = 0
-    while len(merged) > 1 and i < len(merged):
-        if merged[i] < min_chunk:
-            if i == len(merged) - 1:
-                merged[i - 1] += merged.pop(i)
-                i -= 1
-                continue
-            merged[i + 1] += merged.pop(i)
-            continue
-        i += 1
-    return tuple(merged)
-
-
-def _ensure_min_spatial_chunks(ds: Dataset, min_chunk: int) -> Dataset:
-    """Ensure every spatial chunk has at least `min_chunk` pixels when multi-chunked."""
-    if min_chunk <= 0 or not bool(ds.chunks):
-        return ds
-    rechunks: dict[str, tuple[int, ...]] = {}
-    for dim in ("y", "x"):
-        if dim in ds.chunks:
-            dim_chunks = ds.chunks[dim]
-            if len(dim_chunks) > 1 and min(dim_chunks) < min_chunk:
-                rechunks[dim] = _merge_small_chunks(dim_chunks, min_chunk)
-    return ds.chunk(rechunks) if rechunks else ds
-
-
-def mask_clouds(xr: Dataset, mask_filters: dict) -> Dataset:
-    """Mask nodata and configured SCL classes (with optional morphological
-    cleanup) from `xr`."""
-    xr = _ensure_min_spatial_chunks(xr, _max_filter_depth(mask_filters))
-    scl = xr["scl"]
-    mask = scl == 0
-
-    for label, ops in mask_filters.items():
-        if isinstance(label, tuple):
-            to_mask = scl.isin([SCL_VALUES[v] for v in label])
-        else:
-            to_mask = scl == SCL_VALUES[label]
-        mask = mask | (mask_cleanup(to_mask, ops) if ops else to_mask)
-
-    return erase_bad(xr, mask)
 
 
 def resolve_model_s3_uri(
@@ -256,21 +77,45 @@ def _find_model_file(directory: Path) -> Path:
     return candidates[0]
 
 
-def fetch_and_extract_model(
-    model_path: str, dest_dir: str | Path, s3_client=None
-) -> Path:
-    """Fetch a model archive/file from local disk or S3 and return the `.joblib` path."""
-    dest = Path(dest_dir)
-    dest.mkdir(parents=True, exist_ok=True)
+def _extract_zip_to(zip_path: Path, dest_dir: Path) -> Path:
+    extract_dir = dest_dir / "extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    _safe_extract_zip(zip_path, extract_dir)
+    return _find_model_file(extract_dir)
 
+
+def _download_s3_file(bucket: str, key: str, dest: Path, s3_client=None) -> None:
+    if s3_client is not None:
+        s3_client.download_file(bucket, key, str(dest))
+        return
+    try:
+        boto3.client("s3").download_file(bucket, key, str(dest))
+    except (NoCredentialsError, ClientError):
+        unsigned = boto3.client("s3", config=Config(signature_version=UNSIGNED))
+        unsigned.download_file(bucket, key, str(dest))
+
+
+def fetch_and_extract_model(
+    model_path: str,
+    dest_dir: str | Path,
+    s3_client=None,
+    overwrite: bool = False,
+) -> Path:
+    """Fetch a model `.joblib` or `.zip` from disk or S3 and return `.joblib` path."""
     local_candidate = Path(model_path)
     if local_candidate.is_file():
         if local_candidate.suffix.lower() == ".zip":
-            extract_dir = dest / "extracted"
-            extract_dir.mkdir(parents=True, exist_ok=True)
-            _safe_extract_zip(local_candidate, extract_dir)
-            return _find_model_file(extract_dir)
+            return _extract_zip_to(local_candidate, Path(dest_dir))
         return local_candidate
+
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    extract_dir = dest / "extracted"
+    if not overwrite and extract_dir.is_dir():
+        try:
+            return _find_model_file(extract_dir)
+        except FileNotFoundError:
+            pass
 
     s3_uri = resolve_model_s3_uri(model_path)
     parsed = urlparse(s3_uri)
@@ -279,59 +124,12 @@ def fetch_and_extract_model(
     if not bucket or not key:
         raise ValueError(f"Invalid S3 model URI: {s3_uri!r}")
 
-    client = boto3.client("s3") if s3_client is None else s3_client
     downloaded = dest / Path(key).name
-    client.download_file(bucket, key, str(downloaded))
+    _download_s3_file(bucket, key, downloaded, s3_client=s3_client)
 
     if downloaded.suffix.lower() == ".zip":
-        extract_dir = dest / "extracted"
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        _safe_extract_zip(downloaded, extract_dir)
-        return _find_model_file(extract_dir)
+        return _extract_zip_to(downloaded, dest)
     return downloaded
-
-
-def _nanmedian_nonzero(block: np.ndarray) -> np.ndarray:
-    arr = block.astype(np.float32, copy=True)
-    arr[arr == 0] = np.nan
-    with np.errstate(all="ignore"):
-        return np.nanmedian(arr, axis=0).astype(np.float32, copy=False)
-
-
-def compute_median_composite(
-    ds: Dataset, median_chunk_size: int = DEFAULT_MEDIAN_CHUNK_SIZE
-) -> Dataset:
-    """Compute a per-pixel temporal median over non-zero observations as float32."""
-    if bool(ds.chunks):
-        rechunks: dict[str, int] = {"time": -1}
-        for dim in ("y", "x"):
-            if dim in ds.sizes:
-                target = max(1, min(median_chunk_size, ds.sizes[dim]))
-                if dim not in ds.chunks or max(ds.chunks[dim]) > target:
-                    rechunks[dim] = target
-        ds = ds.chunk(rechunks)
-
-    out_vars: dict[str, DataArray] = {}
-    for name, da in ds.data_vars.items():
-        if da.chunks is not None:
-            if da.get_axis_num("time") != 0:
-                other_dims = [d for d in da.dims if d != "time"]
-                da = da.transpose("time", *other_dims)
-            med_data = da.data.map_blocks(
-                _nanmedian_nonzero, dtype=np.float32, drop_axis=0
-            )
-        else:
-            med_data = _nanmedian_nonzero(
-                np.moveaxis(da.values, da.get_axis_num("time"), 0)
-            )
-        out_dims = [d for d in da.dims if d != "time"]
-        out_coords = {k: v for k, v in da.coords.items() if "time" not in v.dims}
-        out_vars[name] = DataArray(
-            med_data, dims=out_dims, coords=out_coords, attrs=da.attrs
-        )
-
-    out_coords = {k: v for k, v in ds.coords.items() if "time" not in v.dims}
-    return Dataset(out_vars, coords=out_coords, attrs=ds.attrs).compute()
 
 
 def _safe_ratio(num: DataArray, denom: DataArray) -> DataArray:
@@ -346,13 +144,14 @@ def _safe_ratio(num: DataArray, denom: DataArray) -> DataArray:
 
 
 def add_spectral_indices(
-    composite: Dataset, *, scale: float | None = REFLECTANCE_SCALE
+    composite: Dataset, *, scale: float | None = None
 ) -> Dataset:
-    """Scale reflectance bands (if requested) and add lowercase ndvi, ndmi, ndre, and evi."""
+    """Optionally scale spectral bands and add lowercase ndvi, ndmi, ndre, and evi."""
     out_vars: dict[str, DataArray] = {}
     scale_f32 = np.float32(scale) if scale is not None else None
+    spectral_set = set(GEOMAD_SPECTRAL_BANDS)
     for name, da in composite.data_vars.items():
-        if name in S2_REFLECTANCE_BANDS:
+        if name in spectral_set:
             band = da.astype(np.float32)
             out_vars[name] = band / scale_f32 if scale_f32 is not None else band
         else:
@@ -373,6 +172,33 @@ def add_spectral_indices(
     )
 
     return Dataset(out_vars, coords=composite.coords, attrs=composite.attrs)
+
+
+def prepare_geomad_features(ds: Dataset) -> Dataset:
+    """Mask GeoMAD nodata, scale to float32, collapse time, and add indices."""
+    scale = np.float32(GEOMAD_SCALE)
+    spectral_set = set(GEOMAD_SPECTRAL_BANDS)
+    mad_set = set(GEOMAD_MAD_BANDS)
+
+    scaled: dict[str, DataArray] = {}
+    for name, da in ds.data_vars.items():
+        if name in spectral_set:
+            scaled[name] = (
+                da.astype("float32").where(da != SPECTRAL_NODATA) * scale
+            )
+        elif name in mad_set:
+            scaled[name] = da.astype("float32").where(da != MAD_NODATA) * scale
+        else:
+            scaled[name] = da
+
+    composite = Dataset(scaled, coords=ds.coords, attrs=ds.attrs)
+    if "time" in composite.dims:
+        if composite.sizes["time"] == 1:
+            composite = composite.isel(time=0, drop=True)
+        else:
+            composite = composite.median(dim="time", skipna=True, keep_attrs=True)
+
+    return add_spectral_indices(composite, scale=None)
 
 
 def _resolve_feature_order(
@@ -410,7 +236,7 @@ def _as_uint8_band(
     scale: float | None = None,
     offset: float | None = None,
 ) -> DataArray:
-    """Wrap a uint8 array with `template`'s coords/dims, nodata, and optional scale/offset."""
+    """Wrap uint8 data with `template` coords/dims, nodata, and scale/offset."""
     result = template.copy(data=data.astype(np.uint8, copy=False))
     result.attrs = {
         k: v for k, v in template.attrs.items() if k not in ("nodata", "_FillValue")
@@ -424,31 +250,18 @@ def _as_uint8_band(
 
 
 class FIProcessor(Processor):
-    """Run cloud masking, temporal median compositing, spectral index calculation,
-    and Random Forest classification/probability inference on Sentinel-2 scenes."""
+    """Mask/scale GeoMAD bands, derive indices, and run Random Forest inference."""
 
     def __init__(
         self,
         model_local_path: str | Path,
         send_area_to_processor: bool = False,
-        min_timesteps: int = 0,
-        drop_vars: list[str] | None = None,
-        mask_filters: dict | None = None,
         batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
-        median_chunk_size: int = DEFAULT_MEDIAN_CHUNK_SIZE,
         **kwargs,
     ) -> None:
         super().__init__(send_area_to_processor, **kwargs)
         self.model_local_path = Path(model_local_path)
-        self.min_timesteps = min_timesteps
-        self.drop_vars = ["scl"] if drop_vars is None else list(drop_vars)
-        self.mask_filters = (
-            dict(mask_filters)
-            if mask_filters is not None
-            else dict(DEFAULT_S2_MASK_FILTERS)
-        )
         self.batch_size = batch_size
-        self.median_chunk_size = median_chunk_size
 
         self.model = joblib.load(self.model_local_path)
         classes = np.asarray(self.model.classes_)
@@ -465,35 +278,29 @@ class FIProcessor(Processor):
             )
         self._classes_u8 = classes.astype(np.uint8)
 
-    def _prepare_input(self, xr: Dataset) -> Dataset:
-        if xr.time.size < self.min_timesteps:
-            raise EmptyCollectionError(
-                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
-            )
-        return xr.drop_vars(self.drop_vars, errors="ignore") if self.drop_vars else xr
-
-    def predict_composite(self, composite: Dataset) -> Dataset:
-        """Derive spectral indices and run Random Forest inference on `composite`."""
-        features_ds = add_spectral_indices(composite)
-        template = composite[S2_FEATURE_BANDS[0]]
-
+    def predict_features(self, features_ds: Dataset) -> Dataset:
+        """Run batched Random Forest inference on prepared GeoMAD features."""
+        template = features_ds["red"]
         available = {
             name: features_ds[name].values.astype(np.float32, copy=False)
-            for name in FEATURE_NAMES
+            for name in features_ds.data_vars
         }
         col_names, ordered_arrays = _resolve_feature_order(self.model, available)
         use_dataframe = hasattr(self.model, "feature_names_in_")
 
-        X = np.column_stack([arr.ravel() for arr in ordered_arrays])
-        n_pixels = X.shape[0]
-        valid_indices = np.flatnonzero(np.all(np.isfinite(X), axis=1))
+        flat_arrays = [arr.ravel() for arr in ordered_arrays]
+        n_pixels = flat_arrays[0].shape[0]
+        valid_mask = np.ones(n_pixels, dtype=bool)
+        for arr in flat_arrays:
+            valid_mask &= np.isfinite(arr)
+        valid_indices = np.flatnonzero(valid_mask)
 
         cls_flat = np.full(n_pixels, UINT8_NODATA, dtype=np.uint8)
         prob_flat = np.full(n_pixels, UINT8_NODATA, dtype=np.uint8)
 
         for start in range(0, len(valid_indices), self.batch_size):
             idx_slice = valid_indices[start : start + self.batch_size]
-            X_batch = X[idx_slice]
+            X_batch = np.column_stack([arr[idx_slice] for arr in flat_arrays])
             X_input = (
                 pd.DataFrame(X_batch, columns=col_names) if use_dataframe else X_batch
             )
@@ -522,23 +329,13 @@ class FIProcessor(Processor):
         )
 
     def process(self, xr: Dataset) -> Dataset:
-        if xr.time.size < self.min_timesteps:
-            raise EmptyCollectionError(
-                f"{xr.time.size} is less than {self.min_timesteps} timesteps"
-            )
-
-        if "scl" in xr:
-            xr = mask_clouds(xr, mask_filters=self.mask_filters)
-        xr = self._prepare_input(xr)
-
-        composite = compute_median_composite(
-            xr, median_chunk_size=self.median_chunk_size
-        )
-        return self.predict_composite(composite)
+        if "time" in xr.dims and xr.sizes["time"] == 0:
+            raise EmptyCollectionError("No GeoMAD timesteps loaded")
+        return self.predict_features(prepare_geomad_features(xr))
 
 
 class FIPostProcessor(Processor):
-    """Attach common sensor STAC properties to the processed Forest Invasives dataset."""
+    """Attach common sensor STAC properties to the processed dataset."""
 
     def __init__(self, extra_stac_properties: dict | None = None) -> None:
         self._extra_stac_properties = (

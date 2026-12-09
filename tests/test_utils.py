@@ -12,43 +12,62 @@ from odc.geo.geobox import GeoBox
 from sklearn.ensemble import RandomForestClassifier
 from xarray import DataArray, Dataset
 
-from stac_metadata import FEATURE_NAMES, S2_FEATURE_BANDS
+from stac_metadata import (
+    FEATURE_NAMES,
+    GEOMAD_MAD_BANDS,
+    GEOMAD_SPECTRAL_BANDS,
+    SPECTRAL_INDICES,
+)
 from utils import (
-    DEFAULT_S2_MASK_FILTERS,
+    DEFAULT_MODEL_NAME,
+    MAD_NODATA,
     PROBABILITY_SCALE,
+    SPECTRAL_NODATA,
     UINT8_NODATA,
     FIPostProcessor,
     FIProcessor,
     add_spectral_indices,
-    compute_median_composite,
     fetch_and_extract_model,
-    mask_clouds,
+    prepare_geomad_features,
     resolve_model_s3_uri,
 )
+
+CORE_14_FEATURES = [
+    "blue",
+    "green",
+    "red",
+    "rededge1",
+    "rededge2",
+    "rededge3",
+    "nir",
+    "nir09",
+    "swir16",
+    "swir22",
+    *SPECTRAL_INDICES,
+]
 
 
 def _make_geobox(width: int = 4, height: int = 4) -> GeoBox:
     return GeoBox.from_bbox(
         (0.0, 0.0, float(width * 10), float(height * 10)),
-        crs="EPSG:32601",
+        crs="EPSG:3832",
         resolution=10,
     )
 
 
-def _make_s2_dataset(
-    n_times: int = 5, width: int = 4, height: int = 4, chunked: bool = False
+def _make_geomad_dataset(
+    n_times: int = 1, width: int = 4, height: int = 4
 ) -> Dataset:
     geobox = _make_geobox(width=width, height=height)
-    times = pd.date_range("2025-03-01", periods=n_times, freq="15D")
+    times = pd.date_range("2025-01-01", periods=n_times, freq="365D")
     rng = np.random.default_rng(42)
 
     data_vars = {}
-    for idx, band in enumerate(S2_FEATURE_BANDS):
+    for idx, band in enumerate(GEOMAD_SPECTRAL_BANDS):
         arr = rng.integers(800, 4500, size=(n_times, height, width), dtype=np.uint16)
-        # Keep bands clearly ordered so indices have deterministic non-zero denominators
         if band in ("nir", "swir16", "rededge1"):
             arr = arr + np.uint16(1000 + idx * 100)
-        da = DataArray(
+        data_vars[band] = DataArray(
             arr,
             dims=("time", "y", "x"),
             coords={
@@ -57,25 +76,20 @@ def _make_s2_dataset(
                 "x": geobox.coords["x"].values,
             },
         )
-        data_vars[band] = da
 
-    scl = np.full((n_times, height, width), 4, dtype=np.uint16)  # vegetation
-    data_vars["scl"] = DataArray(
-        scl,
-        dims=("time", "y", "x"),
-        coords={
-            "time": times,
-            "y": geobox.coords["y"].values,
-            "x": geobox.coords["x"].values,
-        },
-    )
+    for band in GEOMAD_MAD_BANDS:
+        arr = rng.integers(100, 1200, size=(n_times, height, width), dtype=np.uint16)
+        data_vars[band] = DataArray(
+            arr,
+            dims=("time", "y", "x"),
+            coords={
+                "time": times,
+                "y": geobox.coords["y"].values,
+                "x": geobox.coords["x"].values,
+            },
+        )
 
-    ds = Dataset(data_vars).odc.assign_crs(geobox.crs)
-    for var in ds.data_vars:
-        ds[var].odc.nodata = 0
-    if chunked:
-        ds = ds.chunk({"time": 1, "y": 2, "x": 2})
-    return ds
+    return Dataset(data_vars).odc.assign_crs(geobox.crs)
 
 
 def _train_dummy_rf(
@@ -85,7 +99,7 @@ def _train_dummy_rf(
     n_samples = 40
     cols = list(feature_cols) if feature_cols is not None else list(FEATURE_NAMES)
     X_np = rng.uniform(0.05, 0.8, size=(n_samples, len(cols))).astype(np.float32)
-    y = np.array([0 if i < 20 else 2 for i in range(n_samples)], dtype=np.int64)
+    y = np.array([1 if i < 20 else 8 for i in range(n_samples)], dtype=np.int64)
     clf = RandomForestClassifier(n_estimators=10, random_state=0)
     if with_feature_names:
         clf.fit(pd.DataFrame(X_np, columns=cols), y)
@@ -96,12 +110,12 @@ def _train_dummy_rf(
 
 def test_resolve_model_s3_uri():
     assert (
-        resolve_model_s3_uri("RF_Invasives_2025.zip")
-        == "s3://dep-public-staging/dep_s2_fi/models/RF_Invasives_2025.zip"
+        resolve_model_s3_uri(DEFAULT_MODEL_NAME)
+        == f"s3://dep-public-staging/dep_s2_fi/models/{DEFAULT_MODEL_NAME}"
     )
     assert (
-        resolve_model_s3_uri("/nested/RF_Invasives_2025.zip")
-        == "s3://dep-public-staging/dep_s2_fi/models/nested/RF_Invasives_2025.zip"
+        resolve_model_s3_uri(f"/nested/{DEFAULT_MODEL_NAME}")
+        == f"s3://dep-public-staging/dep_s2_fi/models/nested/{DEFAULT_MODEL_NAME}"
     )
     assert (
         resolve_model_s3_uri("s3://custom-bucket/path/model.zip")
@@ -110,140 +124,110 @@ def test_resolve_model_s3_uri():
 
 
 def test_fetch_and_extract_model_local_zip_ignores_macosx(tmp_path: Path):
-    model_src = tmp_path / "rf_model.joblib"
-    clf = _train_dummy_rf()
-    joblib.dump(clf, model_src)
+    model_src = tmp_path / "geomad.joblib"
+    joblib.dump(_train_dummy_rf(), model_src)
 
-    zip_path = tmp_path / "RF_Invasives_2025.zip"
+    zip_path = tmp_path / DEFAULT_MODEL_NAME
     with ZipFile(zip_path, "w") as zf:
-        zf.write(model_src, arcname="models/rf_model.joblib")
-        zf.writestr("__MACOSX/models/._rf_model.joblib", b"junk")
+        zf.write(model_src, arcname="models/geomad.joblib")
+        zf.writestr("__MACOSX/models/._geomad.joblib", b"junk")
 
-    out_dir = tmp_path / "extract"
-    extracted = fetch_and_extract_model(str(zip_path), out_dir)
-    assert extracted.exists()
-    assert extracted.name == "rf_model.joblib"
-    loaded = joblib.load(extracted)
-    assert list(loaded.classes_) == [0, 2]
+    extracted = fetch_and_extract_model(str(zip_path), tmp_path / "out")
+    assert extracted.name == "geomad.joblib"
+    assert extracted.is_file()
 
 
 def test_fetch_and_extract_model_local_joblib(tmp_path: Path):
-    model_src = tmp_path / "rf_model.joblib"
+    model_src = tmp_path / "direct.joblib"
     joblib.dump(_train_dummy_rf(), model_src)
 
-    result = fetch_and_extract_model(str(model_src), tmp_path / "unused")
-    assert result == model_src
+    resolved = fetch_and_extract_model(str(model_src), tmp_path / "out")
+    assert resolved == model_src
 
 
 def test_fetch_and_extract_model_s3_zip(tmp_path: Path):
-    model_src = tmp_path / "rf_model.joblib"
+    model_src = tmp_path / "s3_model.joblib"
     joblib.dump(_train_dummy_rf(), model_src)
-    s3_zip = tmp_path / "remote.zip"
-    with ZipFile(s3_zip, "w") as zf:
-        zf.write(model_src, arcname="rf_model.joblib")
+    zip_src = tmp_path / "src.zip"
+    with ZipFile(zip_src, "w") as zf:
+        zf.write(model_src, arcname="s3_model.joblib")
 
-    mock_client = MagicMock()
+    fake_s3 = MagicMock()
 
-    def fake_download(bucket, key, filename):
+    def _download(bucket, key, dest):
         assert bucket == "dep-public-staging"
-        assert key == "dep_s2_fi/models/RF_Invasives_2025.zip"
-        Path(filename).write_bytes(s3_zip.read_bytes())
+        assert key == f"dep_s2_fi/models/{DEFAULT_MODEL_NAME}"
+        Path(dest).write_bytes(zip_src.read_bytes())
 
-    mock_client.download_file.side_effect = fake_download
+    fake_s3.download_file.side_effect = _download
 
     extracted = fetch_and_extract_model(
-        "RF_Invasives_2025.zip", tmp_path / "dl", s3_client=mock_client
+        DEFAULT_MODEL_NAME, tmp_path / "dl", s3_client=fake_s3
     )
-    assert extracted.name == "rf_model.joblib"
-    mock_client.download_file.assert_called_once()
+    assert extracted.name == "s3_model.joblib"
+
+    # Second call with overwrite=False reuses extracted cache without hitting S3
+    fake_s3.download_file.reset_mock()
+    cached = fetch_and_extract_model(
+        DEFAULT_MODEL_NAME, tmp_path / "dl", s3_client=fake_s3, overwrite=False
+    )
+    assert cached == extracted
+    fake_s3.download_file.assert_not_called()
+
+
+def test_fetch_and_extract_model_falls_back_to_unsigned_s3(
+    monkeypatch, tmp_path: Path
+):
+    from botocore import UNSIGNED
+    from botocore.exceptions import NoCredentialsError
+    import utils
+
+    model_src = tmp_path / "public.joblib"
+    joblib.dump(_train_dummy_rf(), model_src)
+    zip_src = tmp_path / "pub.zip"
+    with ZipFile(zip_src, "w") as zf:
+        zf.write(model_src, arcname="public.joblib")
+
+    class _SignedClient:
+        def download_file(self, bucket, key, dest):
+            raise NoCredentialsError()
+
+    class _UnsignedClient:
+        def download_file(self, bucket, key, dest):
+            Path(dest).write_bytes(zip_src.read_bytes())
+
+    def _fake_client(service, config=None):
+        if config is not None and config.signature_version == UNSIGNED:
+            return _UnsignedClient()
+        return _SignedClient()
+
+    monkeypatch.setattr(utils.boto3, "client", _fake_client)
+    extracted = fetch_and_extract_model(DEFAULT_MODEL_NAME, tmp_path / "anon_dl")
+    assert extracted.name == "public.joblib"
 
 
 def test_fetch_and_extract_model_errors(tmp_path: Path):
     empty_zip = tmp_path / "empty.zip"
-    with ZipFile(empty_zip, "w") as zf:
-        zf.writestr("readme.txt", "no model here")
-
+    with ZipFile(empty_zip, "w"):
+        pass
     with pytest.raises(FileNotFoundError):
-        fetch_and_extract_model(str(empty_zip), tmp_path / "out1")
+        fetch_and_extract_model(str(empty_zip), tmp_path / "empty_out")
 
-    multi_zip = tmp_path / "multi.zip"
-    with ZipFile(multi_zip, "w") as zf:
-        zf.writestr("a.joblib", "a")
-        zf.writestr("b.joblib", "b")
-
-    with pytest.raises(ValueError, match="Expected one .joblib"):
-        fetch_and_extract_model(str(multi_zip), tmp_path / "out2")
-
-    slip_zip = tmp_path / "slip.zip"
-    with ZipFile(slip_zip, "w") as zf:
-        zf.writestr("../escape.joblib", "bad")
-
+    unsafe_zip = tmp_path / "unsafe.zip"
+    with ZipFile(unsafe_zip, "w") as zf:
+        zf.writestr("../escape.joblib", b"bad")
     with pytest.raises(ValueError, match="Unsafe zip member path"):
-        fetch_and_extract_model(str(slip_zip), tmp_path / "out3")
-
-
-def test_compute_median_composite_excludes_zero_and_handles_dask():
-    geobox = _make_geobox(width=2, height=2)
-    times = pd.date_range("2025-03-01", periods=3, freq="10D")
-    # Pixel (0,0): [0, 1000, 3000] -> median of valid [1000, 3000] = 2000 (not 1000!)
-    # Pixel (0,1): [0, 0, 0] -> NaN
-    # Pixel (1,0): [2000, 2000, 2000] -> 2000
-    # Pixel (1,1): [1000, 4000, 0] -> 2500
-    arr = np.array(
-        [
-            [[0, 0], [2000, 1000]],
-            [[1000, 0], [2000, 4000]],
-            [[3000, 0], [2000, 0]],
-        ],
-        dtype=np.uint16,
-    )
-    da = DataArray(
-        arr,
-        dims=("time", "y", "x"),
-        coords={
-            "time": times,
-            "y": geobox.coords["y"].values,
-            "x": geobox.coords["x"].values,
-        },
-    )
-    ds = (
-        Dataset({"red": da})
-        .odc.assign_crs(geobox.crs)
-        .chunk({"time": 1, "y": 1, "x": 1})
-    )
-
-    comp = compute_median_composite(ds, median_chunk_size=1)
-    assert comp["red"].dtype == np.float32
-    np.testing.assert_allclose(comp["red"].values[0, 0], 2000.0)
-    assert np.isnan(comp["red"].values[0, 1])
-    np.testing.assert_allclose(comp["red"].values[1, 0], 2000.0)
-    np.testing.assert_allclose(comp["red"].values[1, 1], 2500.0)
-
-
-def test_mask_clouds_and_median_with_small_trailing_chunk():
-    # Shape (time=6, y=32, x=24) chunked at (1, 20, 20) leaves trailing x=4 (< depth 9).
-    ds = _make_s2_dataset(n_times=6, width=24, height=32, chunked=False).chunk(
-        {"time": 1, "y": 20, "x": 20}
-    )
-    masked = mask_clouds(ds, DEFAULT_S2_MASK_FILTERS).drop_vars(["scl"])
-    assert min(masked.chunks["x"]) >= 9
-    comp = compute_median_composite(masked, median_chunk_size=16)
-    assert comp["red"].shape == (32, 24)
-    assert np.isfinite(comp["red"].values).all()
+        fetch_and_extract_model(str(unsafe_zip), tmp_path / "unsafe_out")
 
 
 def test_add_spectral_indices_values_and_zero_denominator():
     geobox = _make_geobox(width=2, height=1)
-    vals = {
-        band: np.array([[2000.0, 0.0]], dtype=np.float32) for band in S2_FEATURE_BANDS
-    }
-    vals["coastal"] = np.array([[2000.0, 0.0]], dtype=np.float32)
-    vals["emad"] = np.array([[0.123, 0.0]], dtype=np.float32)
-    vals["nir"] = np.array([[4000.0, 0.0]], dtype=np.float32)
-    vals["red"] = np.array([[1000.0, 0.0]], dtype=np.float32)
-    vals["blue"] = np.array([[500.0, 0.0]], dtype=np.float32)
-    vals["rededge1"] = np.array([[2000.0, 0.0]], dtype=np.float32)
-    vals["swir16"] = np.array([[1000.0, 0.0]], dtype=np.float32)
+    vals = {band: np.full((1, 2), 0.1, dtype=np.float32) for band in GEOMAD_SPECTRAL_BANDS}
+    vals["nir"][:] = [0.4, 0.0]
+    vals["red"][:] = [0.1, 0.0]
+    vals["blue"][:] = [0.05, 0.0]
+    vals["rededge1"][:] = [0.2, 0.0]
+    vals["swir16"][:] = [0.1, 0.0]
 
     comp = Dataset(
         {
@@ -260,19 +244,7 @@ def test_add_spectral_indices_values_and_zero_denominator():
     ).odc.assign_crs(geobox.crs)
 
     out = add_spectral_indices(comp)
-    assert list(out.data_vars) == [
-        *S2_FEATURE_BANDS,
-        "coastal",
-        "emad",
-        "ndvi",
-        "ndmi",
-        "ndre",
-        "evi",
-    ]
-    # Existing extra vars and other reflectance bands are preserved
-    np.testing.assert_allclose(out["emad"].values[0, 0], 0.123, rtol=1e-6)
-    np.testing.assert_allclose(out["coastal"].values[0, 0], 0.2, rtol=1e-6)
-    # Scaled reflectance check: nir=0.4, red=0.1, blue=0.05, rededge1=0.2, swir16=0.1
+    assert list(out.data_vars) == [*GEOMAD_SPECTRAL_BANDS, *SPECTRAL_INDICES]
     np.testing.assert_allclose(out["nir"].values[0, 0], 0.4, rtol=1e-6)
     np.testing.assert_allclose(
         out["ndvi"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
@@ -286,27 +258,51 @@ def test_add_spectral_indices_values_and_zero_denominator():
     expected_evi = 2.5 * (0.4 - 0.1) / (0.4 + 6.0 * 0.1 - 7.5 * 0.05 + 1.0)
     np.testing.assert_allclose(out["evi"].values[0, 0], expected_evi, rtol=1e-6)
 
-    # Zero denominator -> NaN for ndvi/ndmi/ndre
     assert np.isnan(out["ndvi"].values[0, 1])
     assert np.isnan(out["ndmi"].values[0, 1])
     assert np.isnan(out["ndre"].values[0, 1])
 
-    # Passing scale=None keeps pre-scaled bands intact without double scaling
-    rescaled = add_spectral_indices(
-        out.drop_vars(["ndvi", "ndmi", "ndre", "evi"]), scale=None
-    )
-    np.testing.assert_allclose(rescaled["nir"].values[0, 0], 0.4, rtol=1e-6)
-    np.testing.assert_allclose(
-        rescaled["ndvi"].values[0, 0], (0.4 - 0.1) / (0.4 + 0.1), rtol=1e-6
-    )
+
+@pytest.mark.parametrize("n_times", [1, 2])
+def test_prepare_geomad_features_masks_nodata_scales_and_collapses_time(n_times: int):
+    ds = _make_geomad_dataset(n_times=n_times, width=3, height=3)
+    # Pixel (0, 0): spectral nodata=0; pixel (0, 1): MAD nodata=65535;
+    # pixel (0, 2): zero nir+red denominator -> ndvi=NaN while nir=0 still valid if non-zero elsewhere.
+    ds["red"].values[:, 0, 0] = SPECTRAL_NODATA
+    ds["emad"].values[:, 0, 1] = MAD_NODATA
+    ds["nir"].values[:, 0, 2] = 0
+    ds["red"].values[:, 0, 2] = 0
+
+    features = prepare_geomad_features(ds)
+    assert "time" not in features.dims
+    assert list(features.data_vars) == FEATURE_NAMES
+    assert features.odc.geobox == ds.odc.geobox
+
+    # Scaled spectral and MAD bands at a valid pixel (1, 1)
+    assert features["red"].dtype == np.float32
+    assert features["emad"].dtype == np.float32
+    expected_red = float(np.median(ds["red"].values[:, 1, 1])) * 0.0001
+    expected_emad = float(np.median(ds["emad"].values[:, 1, 1])) * 0.0001
+    np.testing.assert_allclose(features["red"].values[1, 1], expected_red, rtol=1e-6)
+    np.testing.assert_allclose(features["emad"].values[1, 1], expected_emad, rtol=1e-6)
+
+    # Spectral nodata masked on spectral band only, MAD nodata masked on MAD band only
+    assert np.isnan(features["red"].values[0, 0])
+    assert np.isfinite(features["emad"].values[0, 0])
+    assert np.isnan(features["emad"].values[0, 1])
+    assert np.isfinite(features["red"].values[0, 1])
+
+    # Zero denominator yields NaN ndvi
+    assert np.isnan(features["ndvi"].values[0, 2])
 
 
 @pytest.mark.parametrize(
     "with_names,cols",
     [
         (True, FEATURE_NAMES),
+        (True, CORE_14_FEATURES),
         # Reordered, mixed-case, and 'MDMI' alias
-        (True, ["EVI", "MDMI", "ndvi", "NDRE", *reversed(S2_FEATURE_BANDS)]),
+        (True, ["EVI", "MDMI", "NDVI", "NDRE", *reversed(GEOMAD_SPECTRAL_BANDS)]),
         (False, FEATURE_NAMES),
     ],
 )
@@ -316,18 +312,13 @@ def test_fi_processor_end_to_end_and_nodata(tmp_path: Path, with_names: bool, co
         _train_dummy_rf(with_feature_names=with_names, feature_cols=cols), model_path
     )
 
-    ds = _make_s2_dataset(n_times=5, width=12, height=12, chunked=False)
-    # Pixel (0, 0): nodata SCL; pixel (0, 1): saturated/defective SCL -> both become nodata 255
-    ds["scl"].values[:, 0, 0] = 0
-    ds["scl"].values[:, 0, 1] = 1
-    ds = ds.chunk({"time": 1, "y": 12, "x": 12})
+    ds = _make_geomad_dataset(n_times=1, width=10, height=10)
+    # Spectral nodata at (0, 0) and MAD nodata at (0, 1)
+    ds["red"].values[:, 0, 0] = SPECTRAL_NODATA
+    ds["emad"].values[:, 0, 1] = MAD_NODATA
 
-    proc_single = FIProcessor(
-        model_local_path=model_path, min_timesteps=5, batch_size=500
-    )
-    proc_batched = FIProcessor(
-        model_local_path=model_path, min_timesteps=5, batch_size=30
-    )
+    proc_single = FIProcessor(model_local_path=model_path, batch_size=500)
+    proc_batched = FIProcessor(model_local_path=model_path, batch_size=23)
 
     out = proc_single.process(ds)
     out_batched = proc_batched.process(ds)
@@ -341,16 +332,20 @@ def test_fi_processor_end_to_end_and_nodata(tmp_path: Path, with_names: bool, co
     assert out["probability"].attrs["offsets"] == 0.0
     assert out.odc.geobox == ds.odc.geobox
 
-    # Pixels (0, 0) and (0, 1) were masked across all timesteps
+    # (0, 0) has NaN red in every feature set -> always nodata 255
     assert out["classification"].values[0, 0] == UINT8_NODATA
     assert out["probability"].values[0, 0] == UINT8_NODATA
-    assert out["classification"].values[0, 1] == UINT8_NODATA
-    assert out["probability"].values[0, 1] == UINT8_NODATA
 
-    # At least some unmasked pixels were classified with valid classes and probabilities 0..100
+    # (0, 1) has NaN emad: masked for all_19 models, valid for core_14 models
+    if any(c.lower() == "emad" for c in cols):
+        assert out["classification"].values[0, 1] == UINT8_NODATA
+        assert out["probability"].values[0, 1] == UINT8_NODATA
+    else:
+        assert out["classification"].values[0, 1] in {1, 8}
+
     valid_mask = out["classification"].values != UINT8_NODATA
     assert valid_mask.any()
-    assert set(np.unique(out["classification"].values[valid_mask])).issubset({0, 2})
+    assert set(np.unique(out["classification"].values[valid_mask])).issubset({1, 8})
     assert np.all(out["probability"].values[valid_mask] <= 100)
 
     np.testing.assert_array_equal(
@@ -361,36 +356,12 @@ def test_fi_processor_end_to_end_and_nodata(tmp_path: Path, with_names: bool, co
     )
 
 
-def test_fi_processor_predict_composite_matches_process(tmp_path: Path):
+def test_fi_processor_empty_time_raises(tmp_path: Path):
     model_path = tmp_path / "model.joblib"
     joblib.dump(_train_dummy_rf(), model_path)
+    ds = _make_geomad_dataset(n_times=1).isel(time=slice(0, 0))
 
-    ds = _make_s2_dataset(n_times=5, width=12, height=12, chunked=False)
-    ds["scl"].values[:, 0, 0] = 0
-    ds["scl"].values[:, 0, 1] = 8
-    ds = ds.chunk({"time": 1, "y": 12, "x": 12})
-
-    proc = FIProcessor(model_local_path=model_path, min_timesteps=5)
-    expected = proc.process(ds)
-
-    masked = mask_clouds(ds, mask_filters=DEFAULT_S2_MASK_FILTERS).drop_vars(["scl"])
-    composite = compute_median_composite(masked)
-    actual = proc.predict_composite(composite)
-
-    assert set(actual.data_vars) == {"classification", "probability"}
-    for var in ("classification", "probability"):
-        np.testing.assert_array_equal(actual[var].values, expected[var].values)
-        assert actual[var].odc.nodata == expected[var].odc.nodata
-        assert actual[var].attrs == expected[var].attrs
-        assert actual[var].odc.geobox == expected[var].odc.geobox
-
-
-def test_fi_processor_min_timesteps_raises(tmp_path: Path):
-    model_path = tmp_path / "model.joblib"
-    joblib.dump(_train_dummy_rf(), model_path)
-    ds = _make_s2_dataset(n_times=2)
-
-    proc = FIProcessor(model_local_path=model_path, min_timesteps=5)
+    proc = FIProcessor(model_local_path=model_path)
     with pytest.raises(EmptyCollectionError):
         proc.process(ds)
 
